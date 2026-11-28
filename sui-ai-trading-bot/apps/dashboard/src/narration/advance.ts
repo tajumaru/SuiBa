@@ -23,6 +23,7 @@ import { voiceText } from "./voice.ts";
 import { memoryNarration } from "./memory.ts";
 import { cycleNarrationText, decisionTrail, sellLinesOf } from "./decision.ts";
 import { chooseWatchTarget, makeWatch, watchEligible } from "./watch.ts";
+import { buySignalAt, narrateWaitingChange, waitingStateOf } from "./waiting.ts";
 import {
   PRICE_LINE_MURMUR_PCT,
   candidateKey,
@@ -220,6 +221,7 @@ export function advanceNarration(
           adoptedTouchSettled[String(rec.origin)] = true;
       }
     }
+    const lastBuySignalAt = buySignalAt(prev.lastBuySignalAt, firstDec, now);
     return finish(
       {
         ...prev,
@@ -227,6 +229,11 @@ export function advanceNarration(
         forecastSettled: adoptedSettled,
         forecastTouchSettled: adoptedTouchSettled,
         watch: firstWatch,
+        lastBuySignalAt,
+        waitingState:
+          vitalState === "alive"
+            ? waitingStateOf(firstDec, firstWatch, lastBuySignalAt, now)
+            : null,
         watchScore: firstScore,
         priceLine: firstPriceLine,
         // A position already open when the feed starts has its sell
@@ -325,7 +332,29 @@ export function advanceNarration(
   };
   stageEvents(work, prev, d);
   stageCandidates(work, prev, d);
+  const strategyStart = work.drafts.length;
   stageStrategy(work, d, vitalState, now);
+  const dec = d.decision;
+  const lastBuySignalAt = buySignalAt(prev.lastBuySignalAt, dec, now);
+  let waitingState = vitalState === "alive" ? prev.waitingState : null;
+  if (
+    vitalState === "alive" &&
+    dec &&
+    dec.evaluatedAt === work.lastDecisionAt &&
+    dec.evaluatedAt <= now
+  ) {
+    waitingState = waitingStateOf(dec, work.watch, lastBuySignalAt, now, prev);
+    if (waitingState !== prev.waitingState && freshDecision(dec, now)) {
+      const draft = narrateWaitingChange(
+        waitingState,
+        dec,
+        work.watch,
+        now,
+        work.drafts.slice(strategyStart),
+      );
+      if (draft) work.drafts.push(draft);
+    }
+  }
   const memory = memoryNarration(d.situationMemory, prev.memoryCooldowns, now);
   if (memory) work.drafts.push(memory.draft);
   stageConnectivity(work, d, now);
@@ -340,6 +369,8 @@ export function advanceNarration(
     {
       ...prev,
       watch: work.watch,
+      lastBuySignalAt,
+      waitingState,
       reach: work.reach,
       hitStreak: work.hitStreak,
       watchScore: work.watchScore,

@@ -153,6 +153,8 @@ export const narrationStateSchema: z.ZodType<NarrationState> = z.object({
   retiredEventThrough: nullableNumber,
   retiredCandidateThrough: nullableNumber,
   pendingCandidateIds: z.array(z.string()).max(50),
+  lastBuySignalAt: nullableNumber.default(null),
+  waitingState: z.enum(["oneLeft", "approaching", "quiet", "long"]).nullable().default(null),
   lastDecisionAt: nullableNumber,
   prevDecisionPrice: nullableNumber,
   lastTrail: trail.nullable(),
