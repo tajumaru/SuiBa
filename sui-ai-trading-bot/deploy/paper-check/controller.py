@@ -2495,6 +2495,12 @@ class ProductionController(Controller):
             return self.refuse_closeout('preflight', unreadable)
 
     def admitted_closeout_eligible(self, record):
+        return self.started_closeout_eligible(record, crash=False)
+
+    def crash_closeout_eligible(self, record):
+        return self.started_closeout_eligible(record, crash=True)
+
+    def started_closeout_eligible(self, record, *, crash):
         # Fail-closed evidence check for the production failure the
         # preflight close-out cannot reach: a run that was admitted,
         # ran, and then failed (the first production run's upstream
@@ -2516,15 +2522,18 @@ class ProductionController(Controller):
         # unreadable evidence, an unclean exit, a failed
         # verification, an unexpected fault — keeps the record in
         # manual reconciliation.
+        phase = 'crash' if crash else 'admitted'
         self._closeout_refusal = None
         unreadable = 'evidence_unreadable'
         try:
             if record.get('admitted') is not True:
-                return self.refuse_closeout('admitted', 'not_admitted')
+                return self.refuse_closeout(phase, 'not_admitted')
             folder = self.folder(record)
             failure = self.b.decode(self.b.read_trusted(folder/'failure.json'))
-            if failure.get('id') != record['id']:
-                return self.refuse_closeout('admitted', 'failure_mismatch')
+            if failure.get('id') != record['id'] or (crash and (
+                    not isinstance(failure.get('stage'), str) or
+                    not failure['stage'] or failure['stage'] == 'preflight')):
+                return self.refuse_closeout(phase, 'failure_mismatch')
             # A guarded operation that dies on a non-4xx error
             # leaves its pending marker in mutation.json (guard
             # clears it only on success or a definitive 4xx
@@ -2541,45 +2550,55 @@ class ProductionController(Controller):
             # names no guarded stage at all, still refuses.
             pending = None
             mutation = folder/'mutation.json'
-            if mutation.exists():
+            if os.path.lexists(mutation):
                 pending = self.b.decode(
                     self.b.read_trusted(mutation)).get('pending')
             pending_closeout = False
             if pending is not None:
                 if type(pending) is not str or \
                         GUARD_STAGE_OPERATIONS.get(failure.get('stage')) != pending:
-                    return self.refuse_closeout('admitted', 'pending_mismatch')
+                    return self.refuse_closeout(phase, 'pending_mismatch')
                 pending_closeout = True
-            state = self.inspect()['State']
-            if state.get('Running') or state.get('ExitCode') != 0 or state.get('OOMKilled'):
-                return self.refuse_closeout('admitted', 'container_not_clean')
-            if pending_closeout and failure.get('stage') in ('backup', 'maintenance-release'):
-                # Both stages run before the worker starts, so the
-                # not-in-effect proof is the preflight one: the
-                # container never started for this session. (A
-                # backup stranded without its pending — the record
-                # write after the backup itself — keeps the started
-                # proof below and stays refused; it is a different
-                # shape from F-2's.)
-                started_at = state.get('StartedAt')
-                if started_at != '0001-01-01T00:00:00Z':
-                    epoch = self.started_at_epoch(started_at)
-                    if epoch is None or epoch >= record['started']/1000:
-                        return self.refuse_closeout('admitted', 'started_at_window')
+            previous = False
+            if crash:
+                inspection, previous = self.crash_inspection(record)
+                if not self.crashed_container(record, inspection):
+                    return self.refuse_closeout(phase, 'container_not_clean')
+                # A worker started in this session cannot prove that an
+                # operation requiring the pre-start state had no effect.
+                if pending_closeout and failure['stage'] in ('backup', 'maintenance-release'):
+                    return self.refuse_closeout(phase, 'pending_mismatch')
             else:
-                epoch = self.started_at_epoch(state.get('StartedAt'))
-                if epoch is None or epoch < record['started']/1000 - 60:
-                    return self.refuse_closeout('admitted', 'started_at_window')
-            unreadable = 'maintenance_failed'
-            self.maintenance(True)
-            unreadable = 'verify_failed'
-            helper, image = self.helper()
-            helper.helper(image, 'verify')
-            unreadable = 'verify_sui_failed'
-            self.verify_sui()
-            unreadable = 'evidence_unreadable'
+                state = self.inspect()['State']
+                if state.get('Running') or state.get('ExitCode') != 0 or state.get('OOMKilled'):
+                    return self.refuse_closeout(phase, 'container_not_clean')
+                if pending_closeout and failure.get('stage') in ('backup', 'maintenance-release'):
+                    # Both stages run before the worker starts, so the
+                    # not-in-effect proof is the preflight one: the
+                    # container never started for this session. (A
+                    # backup stranded without its pending — the record
+                    # write after the backup itself — keeps the started
+                    # proof below and stays refused; it is a different
+                    # shape from F-2's.)
+                    started_at = state.get('StartedAt')
+                    if started_at != '0001-01-01T00:00:00Z':
+                        epoch = self.started_at_epoch(started_at)
+                        if epoch is None or epoch >= record['started']/1000:
+                            return self.refuse_closeout(phase, 'started_at_window')
+                else:
+                    epoch = self.started_at_epoch(state.get('StartedAt'))
+                    if epoch is None or epoch < record['started']/1000 - 60:
+                        return self.refuse_closeout(phase, 'started_at_window')
+                unreadable = 'maintenance_failed'
+                self.maintenance(True)
+                unreadable = 'verify_failed'
+                helper, image = self.helper()
+                helper.helper(image, 'verify')
+                unreadable = 'verify_sui_failed'
+                self.verify_sui()
+                unreadable = 'evidence_unreadable'
             if not self.exited(record):
-                return self.refuse_closeout('admitted', 'controller_still_alive')
+                return self.refuse_closeout(phase, 'controller_still_alive')
             # The four accepted codes are produced by the stop
             # machinery itself when it closes a run whose controller
             # is already gone, and none of them records an
@@ -2615,18 +2634,21 @@ class ProductionController(Controller):
                 failure.get('code') == 'DB_OR_MAINTENANCE_UNCONFIRMED')
             needs_stop_receipts = False
             for fault in folder.glob('fault-*.json'):
-                code = self.b.decode(self.b.read_trusted(fault)).get('error')
+                evidence = self.b.decode(self.b.read_trusted(fault))
+                if crash and evidence.get('id') != record['id']:
+                    return self.refuse_closeout(phase, 'fault_not_accepted')
+                code = evidence.get('error')
                 if code in accepted:
                     continue
                 if code != 'DB_OR_MAINTENANCE_UNCONFIRMED' or not monitoring_db_failure:
-                    return self.refuse_closeout('admitted', 'fault_not_accepted')
+                    return self.refuse_closeout(phase, 'fault_not_accepted')
                 if pending is not None:
-                    return self.refuse_closeout('admitted', 'db_closeout_shape')
+                    return self.refuse_closeout(phase, 'db_closeout_shape')
                 needs_stop_receipts = True
             latch = self.state/'failed.json'
             if os.path.lexists(latch) and \
                     self.b.decode(self.b.read_trusted(latch)).get('id') != record['id']:
-                return self.refuse_closeout('admitted', 'latch_mismatch')
+                return self.refuse_closeout(phase, 'latch_mismatch')
             if needs_stop_receipts:
                 # The fresh maintenance and database checks above
                 # resolve the monitoring failure's earlier uncertainty.
@@ -2639,10 +2661,72 @@ class ProductionController(Controller):
                             stop.get('status') != 'failed_state_unknown' or \
                             type(errors) is not list or \
                             not set(errors) <= {'LATCHED_FAILURE'}:
-                        return self.refuse_closeout('admitted', 'db_closeout_shape')
+                        return self.refuse_closeout(phase, 'db_closeout_shape')
+            if crash:
+                helper, image = self.helper()
+                unreadable = 'verify_failed'
+                self.offline_node('--import', 'tsx', 'docker/vps-data.mjs',
+                                  'verify-without-lifecycle', read_only=False)
+                unreadable = 'verify_sui_failed'
+                self.verify_sui()
+                unreadable = 'verify_failed'
+                self.offline_node('--import', 'tsx', 'docker/vps-data.mjs',
+                                  'crash-closeout', record['id'], read_only=False)
+                helper.helper(image, 'verify')
+                unreadable = 'evidence_unreadable'
+                if not previous:
+                    # Recheck the live container after the helper operations.
+                    latest = self.inspect()
+                    if latest != inspection:
+                        return self.refuse_closeout(phase, 'container_not_clean')
+                    state = inspection['State']
+                    self.b.atomic(folder/'crash-closeout.json', {
+                        'id': record['id'], 'container_id': inspection['Id'],
+                        'StartedAt': state['StartedAt'], 'ExitCode': state['ExitCode'],
+                        'OOMKilled': state['OOMKilled'], 'verify': 'passed',
+                        'inspect': [inspection],
+                    })
+                    self.docker.call(['rm', inspection['Id']], timeout=10)
             return True
         except Exception:
-            return self.refuse_closeout('admitted', unreadable)
+            return self.refuse_closeout(phase, unreadable)
+
+    def crashed_container(self, record, inspection):
+        state = inspection['State']
+        labels = inspection['Config']['Labels']
+        started = self.started_at_epoch(state['StartedAt'])
+        session_end = min(time.time(), record.get('stopped', float('inf'))/1000)
+        return (
+            re.fullmatch(r'[a-f0-9]{64}', inspection['Id']) is not None and
+            labels['com.docker.compose.project'] == 'suiba-vps' and
+            labels['com.docker.compose.service'] == 'bot' and
+            state['Status'] == 'exited' and state['Running'] is False and
+            type(state['ExitCode']) is int and state['ExitCode'] != 0 and
+            type(state['OOMKilled']) is bool and
+            started is not None and record['started']/1000 <= started <= session_end
+        )
+
+    def crash_inspection(self, record):
+        try:
+            return self.inspect(), False
+        except Exception:
+            # Resume a closeout interrupted after removal only if the saved
+            # evidence ties to this run and Docker confirms the worker is absent.
+            saved = self.b.decode(self.b.read_trusted(
+                self.folder(record)/'crash-closeout.json', maximum=PROGRAM_READ_MAXIMUM))
+            inspection, = saved['inspect']
+            require(saved['id'] == record['id'] and saved['verify'] == 'passed' and
+                    saved['container_id'] == inspection['Id'] and
+                    all(saved[key] == inspection['State'][key]
+                        for key in ('StartedAt', 'ExitCode', 'OOMKilled')))
+            for filters in (
+                ['--filter', 'name=^/'+CONTAINER+'$'],
+                ['--filter', 'label=com.docker.compose.project=suiba-vps',
+                 '--filter', 'label=com.docker.compose.service=bot'],
+                ['--filter', 'id='+inspection['Id']],
+            ):
+                require(not self.docker.call(['ps', '-aq', *filters], timeout=10).strip())
+            return inspection, True
 
     def retire_orphan_latch(self):
         # Audit F-7: a production failed.json with no record at
@@ -2673,6 +2757,19 @@ class ProductionController(Controller):
         with self.b.directory(self.state) as directory_fd:
             os.fsync(directory_fd)
 
+    def complete_prod_closeout(self, record):
+        self.receipt(record, 'clean_stopped', [])
+        for fault in self.folder(record).glob('fault-*.json'):
+            fault.unlink()
+        latch = self.state/'failed.json'
+        if os.path.lexists(latch):
+            latch.unlink()
+        record['status'] = 'completed'
+        record['stopped'] = int(time.time()*1000)
+        record['stage'] = 'stopped'
+        self.b.atomic(self.record, record)
+        return {'status': 'completed'}
+
     def prod_stop(self):
         self.prepare_state()
         with self.locked('stop'):
@@ -2685,49 +2782,18 @@ class ProductionController(Controller):
             record = self.current()
             if record['status'] == 'failed_requires_review':
                 with self.locked('mutation'):
-                    if self.preflight_closeout_eligible(record):
-                        # Close the pre-admission failure out as a
-                        # clean stop: the worker never ran, so there
-                        # is nothing to stop and no state to verify
-                        # beyond the evidence just checked. Remove the
-                        # latch artifacts the failed run's own cleanup
-                        # left, so the next prod_start sees the same
-                        # clean state as after a normal stop.
-                        self.receipt(record, 'clean_stopped', [])
-                        for fault in self.folder(record).glob('fault-*.json'):
-                            fault.unlink()
-                        latch = self.state/'failed.json'
-                        if os.path.lexists(latch):
-                            latch.unlink()
-                        record['status'] = 'completed'
-                        record['stopped'] = int(time.time()*1000)
-                        record['stage'] = 'stopped'
-                        self.b.atomic(self.record, record)
-                        return {'status': 'completed'}
+                    preflight_ok = self.preflight_closeout_eligible(record)
                     preflight = self._closeout_refusal
-                    if self.admitted_closeout_eligible(record):
-                        # Close the post-admission failure out as a
-                        # clean stop: the worker already stopped on
-                        # its own failure and the eligibility check
-                        # re-verified the container exit and the
-                        # databases, so there is nothing left to
-                        # stop. Remove the latch artifacts the stop
-                        # attempts left, so the next prod_start sees
-                        # the same clean state as after a normal
-                        # stop. failure.json stays in the folder as
-                        # the record of why the run failed.
-                        self.receipt(record, 'clean_stopped', [])
-                        for fault in self.folder(record).glob('fault-*.json'):
-                            fault.unlink()
-                        latch = self.state/'failed.json'
-                        if os.path.lexists(latch):
-                            latch.unlink()
-                        record['status'] = 'completed'
-                        record['stopped'] = int(time.time()*1000)
-                        record['stage'] = 'stopped'
-                        self.b.atomic(self.record, record)
-                        return {'status': 'completed'}
-                    admitted = self._closeout_refusal
+                    admitted = None
+                    eligible = preflight_ok
+                    if not eligible:
+                        eligible = self.admitted_closeout_eligible(record)
+                        admitted = self._closeout_refusal
+                    if eligible:
+                        return self.complete_prod_closeout(record)
+                    with self.deployment_lock('prod-cleanup'):
+                        if self.crash_closeout_eligible(record):
+                            return self.complete_prod_closeout(record)
                     with contextlib.suppress(Exception):
                         self.b.atomic(self.folder(record)/'closeout-diagnosis.json', {
                             'id': record['id'], 'at': int(time.time()),

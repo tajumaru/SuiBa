@@ -55,16 +55,18 @@ export function isUnknownDatabase(name, rootName, names) {
   );
 }
 
-export function verify(root) {
+export function verify(root, { excludeLifecycle = false } = {}) {
   const names = existingPaperDatabases(dirname(root), basename(root));
   assertInitializedPaperState(dirname(root), basename(root), names);
-  const receipt = JSON.parse(readFileSync(root + ".lifecycle.json", "utf8"));
-  if (
-    receipt.version !== 1 ||
-    receipt.mode !== "PAPER" ||
-    receipt.state !== "clean"
-  )
-    throw Error("VPS_UNCLEAN_SHUTDOWN");
+  if (!excludeLifecycle) {
+    const receipt = JSON.parse(readFileSync(root + ".lifecycle.json", "utf8"));
+    if (
+      receipt.version !== 1 ||
+      receipt.mode !== "PAPER" ||
+      receipt.state !== "clean"
+    )
+      throw Error("VPS_UNCLEAN_SHUTDOWN");
+  }
   if (!lstatSync(root + ".maintenance").isFile())
     throw Error("VPS_MAINTENANCE_REQUIRED");
   for (const name of names) {
@@ -97,6 +99,18 @@ export function verify(root) {
       throw Error(`VPS_UNSAFE_BACKUP_ENTRY:${name}`);
     if (isUnknownDatabase(name, basename(root), names))
       throw Error("VPS_UNKNOWN_DATABASE");
+  }
+}
+
+export function recordCrashCloseout(root, runId) {
+  if (typeof runId !== "string" || !/^[a-f0-9]{32}$/.test(runId))
+    throw Error("INVALID_CRASH_CLOSEOUT_RUN");
+  const lock = acquireInstanceLock(root);
+  try {
+    verify(root, { excludeLifecycle: true });
+    recordLifecycle(root, `crash-closeout:${runId}`, "clean");
+  } finally {
+    lock.close();
   }
 }
 
@@ -136,10 +150,11 @@ if (process.argv[1]?.replaceAll("\\", "/").endsWith("/docker/vps-data.mjs")) {
   const root = process.env.DATABASE_PATH ?? "/app/data/bot.sqlite";
   if (command === "maintenance") maintenance(root);
   else if (command === "initialize") initialize(root, confirmation);
-  else if (command === "verify") {
+  else if (command === "crash-closeout") recordCrashCloseout(root, confirmation);
+  else if (command === "verify" || command === "verify-without-lifecycle") {
     const lock = acquireInstanceLock(root);
     try {
-      verify(root);
+      verify(root, { excludeLifecycle: command === "verify-without-lifecycle" });
     } finally {
       lock.close();
     }
