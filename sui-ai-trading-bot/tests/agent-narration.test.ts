@@ -396,6 +396,22 @@ describe("agent narration: persistence across revisits", () => {
     );
   });
 
+  it("keeps the feed saved before waiting states and buy signal times were recorded", () => {
+    const { db, monitor } = fixture();
+    const d = runningSnapshot(db, monitor, decision({}));
+    const state = advanceNarration(emptyNarrationState(), d, "alive", NOW);
+    const legacy: Record<string, unknown> = { ...state };
+    delete legacy.lastBuySignalAt;
+    delete legacy.waitingState;
+    const saved = storage();
+    saved.setItem("suiba.narration.v1", JSON.stringify(legacy));
+    expect(restoreNarration(saved)).toEqual({
+      ...state,
+      lastBuySignalAt: null,
+      waitingState: null,
+    });
+  });
+
   it("restores a state saved before the per-kind stats existed", () => {
     const legacy = { ...emptyNarrationState() } as Record<string, unknown>;
     delete legacy.watchKindStats;
@@ -821,7 +837,7 @@ describe("agent narration: events", () => {
 });
 
 describe("agent pose", () => {
-  it("points for one met condition when the recorded price rises", () => {
+  it("keeps waiting with one met condition when price rises but the watch is far", () => {
     const { db, monitor } = fixture();
     const d = runningSnapshot(db, monitor, decision({ price: 2.4 }));
     const prev = advanceNarration(emptyNarrationState(), d, "alive", NOW);
@@ -832,8 +848,67 @@ describe("agent pose", () => {
     );
     const state = advanceNarration(prev, next, "alive", NOW);
     expect(agentPose(state, next, botVital(next, false, NOW, NOW), NOW)).toBe(
-      "point",
+      "laptop",
     );
+  });
+
+  it("points at half the watch distance and narrates each approach only on entry", () => {
+    const { db, monitor } = fixture();
+    const initial = runningSnapshot(db, monitor, decision({}));
+    let state = advanceNarration(emptyNarrationState(), initial, "alive", NOW);
+    const baseDistance = state.watch!.declaredDistance;
+    for (const [index, ratio, expectedCount] of [
+      [0, 0.5, 1],
+      [1, 0.4, 1],
+      [2, 0.6, 1],
+      [3, 0.5, 2],
+    ] as const) {
+      const at = NOW + index;
+      const snapshot = runningSnapshot(db, monitor, decision({
+        evaluatedAt: NOW - 50_000,
+        histogram: -baseDistance * ratio,
+      }));
+      snapshot.decision!.evaluatedAt = at;
+      state = advanceNarration(state, snapshot, "alive", at);
+      expect(agentPose(state, snapshot, botVital(snapshot, false, at, at), at))
+        .toBe(ratio <= 0.5 ? "point" : "laptop");
+      expect(state.entries.filter((entry) => entry.text.includes("宣言してたやつ、来てるよ")))
+        .toHaveLength(expectedCount);
+    }
+  });
+
+  it("stands after eight quiet hours and tells it once until another buy signal", () => {
+    const { db, monitor } = fixture();
+    const buy = runningSnapshot(db, monitor, decision({ action: "BUY", evaluatedAt: NOW }));
+    const bought = advanceNarration(emptyNarrationState(), buy, "alive", NOW);
+    expect(bought.lastBuySignalAt).toBe(NOW);
+
+    const threshold = NOW + 8 * 60 * 60 * 1000;
+    const wait = runningSnapshot(db, monitor, decision({}));
+    wait.decision!.evaluatedAt = threshold - 1;
+    wait.decision!.candleTimestamp = threshold - 300_000;
+    const quiet = advanceNarration(bought, wait, "alive", threshold - 1);
+    const vital = botVital(wait, false, NOW, NOW);
+    expect(agentPose(quiet, wait, vital, threshold - 1)).toBe("laptop");
+    expect(agentPose(quiet, wait, vital, threshold)).toBe("normal");
+    const long = advanceNarration(quiet, wait, "alive", threshold);
+    expect(long.entries.slice(quiet.entries.length).map(({ text }) => text))
+      .toEqual(["買いの合図から8時間。引き続き様子を見てるね"]);
+    expect(advanceNarration(long, wait, "alive", threshold + 1).entries)
+      .toEqual(long.entries);
+
+    const nextBuy = runningSnapshot(db, monitor, decision({
+      action: "BUY",
+    }));
+    nextBuy.decision!.evaluatedAt = threshold + 2;
+    nextBuy.decision!.candleTimestamp = threshold - 300_000;
+    const reset = advanceNarration(long, nextBuy, "alive", threshold + 2);
+    expect(reset.lastBuySignalAt).toBe(threshold + 2);
+    const nextWait = runningSnapshot(db, monitor, decision({}));
+    nextWait.decision!.evaluatedAt = threshold + 3;
+    nextWait.decision!.candleTimestamp = threshold - 300_000;
+    const nextQuiet = advanceNarration(reset, nextWait, "alive", threshold + 3);
+    expect(nextQuiet.waitingState).toBe("quiet");
   });
 
   it("weak (degraded) works at the laptop and never points, even with 2/3 conditions met", () => {
@@ -904,6 +979,10 @@ describe("agent pose", () => {
     expect(agentPose(withLine, d2, vital, NOW)).toBe("buyLine");
     // Without the line, two met conditions point as before.
     expect(agentPose(emptyNarrationState(), d2, vital, NOW)).toBe("point");
+    const staleNow = NOW + 360_001;
+    expect(agentPose(withLine, d2, vital, staleNow)).toBe("buyLine");
+    const waiting = advanceNarration(emptyNarrationState(), d2, "alive", NOW);
+    expect(agentPose(waiting, d2, vital, staleNow)).toBe("point");
     // A stopped bot sleeps whatever lines its history holds.
     expect(agentPose(withLine, d, { ...vital, state: "sleeping" }, NOW)).toBe(
       "sleep",

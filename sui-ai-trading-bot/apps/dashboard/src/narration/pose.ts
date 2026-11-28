@@ -3,6 +3,7 @@ import type { OperationsSnapshot } from "../operationsTypes.ts";
 import type { BotVital } from "../botVital.ts";
 import { DECISION_FRESH_MS, freshDecision } from "./state.ts";
 import { metEntryConditions } from "./decision.ts";
+import { waitingStateOf } from "./waiting.ts";
 
 /**
  * The character's pose, derived from the vital state and the feed:
@@ -14,10 +15,11 @@ import { metEntryConditions } from "./decision.ts";
  * - the newest entry is a recorded fill -> pointSmile
  * - an upward spike alert fired on the current cycle -> point (a
  *   downward or volume-only alert never celebrates)
- * - a buy signal just fired, or at least two entry conditions are met
- *   (with the price also rising since the previous cycle when only
- *   one is met) -> point （指立て）
- * - otherwise -> laptop (working at the laptop while watching)
+ * - a standing buy line -> buyLine
+ * - a fresh buy signal, one condition left, or an approaching watch -> point
+ * - a recent watch hit -> pointSmile
+ * - prolonged quiet waiting -> normal
+ * - otherwise -> laptop
  */
 export type PointSmileCause = "trade" | "hit" | null;
 
@@ -64,7 +66,9 @@ export function agentPoseDetails(
   // pointing (the blue artwork points too), and below only a
   // recorded fill and an upward spike.
   if (state.priceLine != null) return result("buyLine");
-  if (fresh) {
+  const waiting = waitingStateOf(dec, state.watch, state.lastBuySignalAt, now, state);
+  if (waiting === "oneLeft" || waiting === "approaching") return result("point");
+  if (waiting == null && fresh) {
     if (dec.action === "BUY") return result("point");
     const met = metEntryConditions(dec);
     if (met >= 2) return result("point");
@@ -82,7 +86,7 @@ export function agentPoseDetails(
     now - state.lastHitAt <= DECISION_FRESH_MS
   )
     return result("pointSmile", "hit");
-  return result("laptop");
+  return result(waiting === "long" ? "normal" : "laptop");
 }
 
 export function agentPose(

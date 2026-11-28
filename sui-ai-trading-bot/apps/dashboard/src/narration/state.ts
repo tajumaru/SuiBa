@@ -150,7 +150,11 @@ export function emptyWatchKindStats(): WatchKindStats {
 /** Which way a spike alert jumped; "volume" is a volume-only spike. */
 export type SpikeAlertDirection = "up" | "down" | "volume";
 
+export type WaitingState = "oneLeft" | "approaching" | "quiet" | "long";
+
 export interface NarrationState {
+  lastBuySignalAt: number | null;
+  waitingState: WaitingState | null;
   lastBossStartAt: number | null;
   lastBossEndAt: number | null;
   entries: NarrationEntry[];
@@ -382,6 +386,8 @@ export function emptyNarrationState(): NarrationState {
     sleepingSince: null,
     lastSleepTalkAt: null,
     lastSleepTalkText: null,
+    lastBuySignalAt: null,
+    waitingState: null,
     watch: null,
     reach: null,
     hitStreak: 0,
