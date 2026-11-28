@@ -1,9 +1,10 @@
 import { afterEach, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { initialize } from "../docker/vps-data.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { initialize, verify } from "../docker/vps-data.mjs";
 
 const folders: string[] = [];
 afterEach(() => {
@@ -62,4 +63,50 @@ it.each([
     name,
     unknown_files: name === null ? [] : [name],
   });
+});
+
+function dataHelper(root: string, ...args: string[]) {
+  return spawnSync(process.execPath, ["--import", "tsx", "docker/vps-data.mjs", ...args], {
+    encoding: "utf8",
+    env: { ...process.env, DATABASE_PATH: root },
+  });
+}
+
+it("verifies a running lifecycle only in the requested mode and records the run on closeout", () => {
+  const { root } = fixture();
+  const lifecycle = root + ".lifecycle.json";
+  writeFileSync(lifecycle, JSON.stringify({ version: 1, mode: "PAPER", state: "running" }));
+  expect(() => verify(root)).toThrow("VPS_UNCLEAN_SHUTDOWN");
+  const partial = dataHelper(root, "verify-without-lifecycle");
+  expect(partial.status, partial.stderr).toBe(0);
+  const runId = "a".repeat(32);
+  const record = dataHelper(root, "crash-closeout", runId);
+  expect(record.status, record.stderr).toBe(0);
+  expect(JSON.parse(readFileSync(lifecycle, "utf8"))).toMatchObject({
+    mode: "PAPER",
+    state: "clean",
+    bootId: `crash-closeout:${runId}`,
+  });
+  expect(() => verify(root)).not.toThrow();
+});
+
+it.each([
+  ["runtime row", "UPDATE bot_runtime_state SET json = '{\"running\":true}' WHERE key = 'runtime'", "VPS_RUNTIME_NOT_STOPPED"],
+  ["integrity", "CREATE TABLE parent (id INTEGER PRIMARY KEY); CREATE TABLE child (id INTEGER REFERENCES parent(id)); INSERT INTO child VALUES (1)", "VPS_INTEGRITY_FAILED"],
+])("refuses to record a clean lifecycle when the %s check fails", (_case, sql, error) => {
+  const { root } = fixture();
+  const lifecycle = root + ".lifecycle.json";
+  const running = JSON.stringify({ version: 1, mode: "PAPER", state: "running" });
+  writeFileSync(lifecycle, running);
+  const db = new DatabaseSync(root, { enableForeignKeyConstraints: false });
+  try {
+    db.exec(sql);
+  } finally {
+    db.close();
+  }
+  expect(() => verify(root, { excludeLifecycle: true })).toThrow(error);
+  const record = dataHelper(root, "crash-closeout", "a".repeat(32));
+  expect(record.status).toBe(1);
+  expect(record.stderr).toContain(error);
+  expect(readFileSync(lifecycle, "utf8")).toBe(running);
 });

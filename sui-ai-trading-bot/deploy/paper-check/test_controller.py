@@ -2489,6 +2489,127 @@ class ProductionTests(unittest.TestCase):
         return time.strftime('%Y-%m-%dT%H:%M:%S',
                              time.gmtime(record['started']//1000 + delta)) + 'Z'
 
+    def crash_fixture(self, root, *, oom=False):
+        ctl = self.make(root)
+        record = self.wedge_admitted(ctl)
+        record['started'] -= 60_000
+        FakeBroker.atomic(ctl.record, record)
+        inspection = ctl.inspect()
+        inspection['Id'] = 'a'*64
+        inspection['State'].update(StartedAt=self.started_at_during(record),
+                                   ExitCode=137 if oom else 1, OOMKilled=oom)
+        inspection['Config']['Labels'].update({
+            'com.docker.compose.project': 'suiba-vps',
+            'com.docker.compose.service': 'bot',
+        })
+        ctl.inspect = lambda: inspection
+        ctl.offline_node = lambda *args, **kwargs: self.calls.append(tuple(args[3:]))
+        return ctl, record, inspection
+
+    @unittest.skipIf(os.name == 'nt', 'Linux flock')
+    def test_prod_stop_closes_crash_and_saves_full_inspection_before_removal(self):
+        for oom in (False, True):
+            with self.subTest(oom=oom), tempfile.TemporaryDirectory() as root:
+                ctl, record, inspection = self.crash_fixture(root, oom=oom)
+                folder = ctl.folder(record)
+                failure = (folder/'failure.json').read_bytes()
+
+                def remove(args, **kwargs):
+                    self.assertEqual(args, ['rm', inspection['Id']])
+                    saved = json.loads((folder/'crash-closeout.json').read_bytes())
+                    self.assertEqual(saved, {
+                        'id': record['id'], 'container_id': inspection['Id'],
+                        'StartedAt': inspection['State']['StartedAt'],
+                        'ExitCode': 137 if oom else 1, 'OOMKilled': oom,
+                        'verify': 'passed', 'inspect': [inspection],
+                    })
+                    self.calls.append('removed')
+
+                ctl.docker.call = remove
+                self.assertEqual(ctl.prod_stop(), {'status': 'completed'})
+                actions = [('verify-without-lifecycle',), ('crash-closeout', record['id']),
+                           ('helper', 'verify'), 'removed']
+                self.assertEqual([call for call in self.calls if call in actions], actions)
+                for path in (folder/'stop.json', ctl.state/'stop.json'):
+                    self.assertEqual(json.loads(path.read_bytes())['status'], 'clean_stopped')
+                self.assertFalse((ctl.state/'failed.json').exists())
+                self.assertFalse(ctl.faults(record))
+                self.assertEqual((folder/'failure.json').read_bytes(), failure)
+                self.assertEqual(ctl.current()['status'], 'completed')
+
+    @unittest.skipIf(os.name == 'nt', 'Linux flock')
+    def test_prod_stop_retries_after_removal_before_completion_receipts(self):
+        with tempfile.TemporaryDirectory() as root:
+            ctl, record, inspection = self.crash_fixture(root)
+
+            def absent():
+                raise RuntimeError('no such container')
+
+            def docker(args, **kwargs):
+                if args == ['rm', inspection['Id']]:
+                    ctl.inspect = absent
+                    return ''
+                self.assertEqual(args[:2], ['ps', '-aq'])
+                return ''
+
+            ctl.docker.call = docker
+            with patch.object(ctl, 'receipt', side_effect=OSError('interrupted')):
+                with self.assertRaisesRegex(OSError, 'interrupted'):
+                    ctl.prod_stop()
+            self.assertEqual(ctl.current()['status'], 'failed_requires_review')
+            self.assertTrue((ctl.folder(record)/'crash-closeout.json').exists())
+            self.assertEqual(ctl.prod_stop(), {'status': 'completed'})
+
+    def test_crash_closeout_refuses_missing_or_conflicting_evidence(self):
+        def fail(*args, **kwargs):
+            raise RuntimeError('fixture verification failed')
+
+        for case in ('wrong record', 'preflight', 'running', 'old start', 'future start',
+                     'partial verify', 'full verify', 'fault', 'foreign latch',
+                     'pending mismatch', 'pending not proven', 'project', 'service', 'state'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as root:
+                ctl, record, inspection = self.crash_fixture(root)
+                folder = ctl.folder(record)
+                failure = json.loads((folder/'failure.json').read_bytes())
+                if case == 'wrong record':
+                    failure['id'] = 'b'*32
+                if case == 'preflight':
+                    failure['stage'] = 'preflight'
+                if case == 'running':
+                    inspection['State']['Running'] = True
+                if case in ('old start', 'future start'):
+                    inspection['State']['StartedAt'] = self.started_at_during(
+                        record, delta=-10 if case == 'old start' else 120)
+                if case == 'partial verify':
+                    ctl.offline_node = fail
+                if case == 'full verify':
+                    helper, image = ctl.helper()
+                    helper.helper = fail
+                    ctl.helper = lambda: (helper, image)
+                if case == 'fault':
+                    ctl.fault(record, 'UNRELATED_FAILURE')
+                if case == 'foreign latch':
+                    FakeBroker.atomic(ctl.state/'failed.json', {'id': 'b'*32})
+                if case in ('pending mismatch', 'pending not proven'):
+                    if case == 'pending not proven':
+                        failure['stage'] = 'backup'
+                    FakeBroker.atomic(folder/'mutation.json', {'pending': 'backup'})
+                if case in ('project', 'service'):
+                    inspection['Config']['Labels']['com.docker.compose.'+case] = 'other'
+                if case == 'state':
+                    inspection['State']['Status'] = 'dead'
+                FakeBroker.atomic(folder/'failure.json', failure)
+
+                self.assertFalse(ctl.crash_closeout_eligible(record))
+                self.assertFalse((folder/'crash-closeout.json').exists())
+                self.assertFalse(any(isinstance(call, tuple) and call[:1] == ('rm',)
+                                     for call in self.calls))
+                self.assertEqual(ctl.current()['status'], 'failed_requires_review')
+                if case == 'full verify':
+                    self.assertIn(('crash-closeout', record['id']), self.calls)
+                else:
+                    self.assertNotIn(('crash-closeout', record['id']), self.calls)
+
     @unittest.skipIf(os.name == 'nt', 'Linux flock')
     def test_prod_stop_closes_an_admitted_failure(self):
         with tempfile.TemporaryDirectory() as root:
