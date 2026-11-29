@@ -132,6 +132,9 @@ jobs:
           { echo "<!-- $MARKER -->";
             echo "本番日次レビュー（対象窓: $(date -u -d "@$SINCE" '+%Y-%m-%d %H:%M')〜$(date -u -d "@$UNTIL" '+%Y-%m-%d %H:%M') UTC）";
             echo "対象 export: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}";
+            if [ "$(jq -r '.scope' export-data/manifest.json)" = PROD_STOPPED_PUBLIC_EXTRACT ]; then
+              echo '本番は停止中です。このレビューは停止時点までのデータです（対象窓は通常どおり直近24時間）。';
+            fi;
             echo; cat report.md; } > comment.md
           NUM=$(gh issue list --label suiba-run-review --state open --limit 1 \
             --json number --jq '.[0].number // empty')
