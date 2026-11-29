@@ -108,6 +108,8 @@ export の失敗はサイクルを落とさない（continue-on-error、artifact
 - 新ワークフロー `suiba-prod-review.yml`：毎日 00:17 JST に schedule 起動し、ゲート変数 `SUIBA_PROD_REVIEW_ENABLED` が無い間は両ジョブとも完全に不発。流れは export（observe 環境、artifact 保持1日）→ `run-review.py` を直近24時間の窓（`--since`/`--until`）で実行 → 常設 Issue #121 へ投稿。投稿先とラベルは検証レビューと共用する。
 - ホスト配布は従来どおり setup-paper-check.sh 経由（controller と export プログラムのピンを同一コミットで更新）。本番はまだ存在しないため実地検証は切替時になる：初回は手動 dispatch（REVIEW-PROD-DAILY）で export とレビュー投稿をスモーク確認してから、ゲート変数を有効化する。
 
+**（2026-11-29 更新）** 止まっている時こそ振り返るため、オーナー判断で PR #132 の「本番が in_progress でなければ拒否する」という決定を置き換え、停止中も取り出せるようにした。本番レコードが completed または failed_requires_review で supervisor の終了を確認できた場合、DB の複製を復旧・検査して公開抽出を作る。停止中の包みは `PROD_STOPPED_PUBLIC_EXTRACT` とし、日次レビューの投稿に停止中であることを明記する。
+
 ## 2026-11-09 板ガード系の throw をエピソード／一時停止経路へ寄せる
 
 2026-11-09 06:55（月曜早朝＝週末明けの薄い板）、24h 検証ランが DeepBook のスプレッドが一度広がっただけで `SPREAD_TOO_WIDE` により即ハード停止した（failed_requires_review、警報 Issue #133）。注文・約定はゼロ、停止処理と DB 整合性は正常だった。

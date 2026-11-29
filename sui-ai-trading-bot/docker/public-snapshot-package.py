@@ -27,7 +27,7 @@ def unpack(package, destination):
         manifest = json.loads(archive.read('manifest.json'))
         if (type(manifest) is not dict or set(manifest) not in ({'version', 'scope', 'public', 'window', 'run', 'sourceArchiveSha256', 'files', 'omitted'}, {'version', 'scope', 'public', 'window', 'run', 'sourceArchiveSha256', 'files', 'aggregates', 'omitted'}) or
                 type(manifest['version']) is not int or manifest['version'] != 2 or manifest['public'] is not True or
-                manifest['scope'] not in ('PRE_RUN_BACKUP_PUBLIC_EXTRACT', 'PROD_LIVE_PUBLIC_EXTRACT') or
+                manifest['scope'] not in ('PRE_RUN_BACKUP_PUBLIC_EXTRACT', 'PROD_LIVE_PUBLIC_EXTRACT', 'PROD_STOPPED_PUBLIC_EXTRACT') or
                 type(manifest['sourceArchiveSha256']) is not str or not re.fullmatch(r'[a-f0-9]{64}', manifest['sourceArchiveSha256'])): raise ValueError()
         window = manifest['window']
         if (type(window) is not dict or set(window) != {'from', 'to'} or
@@ -59,8 +59,15 @@ def unpack(package, destination):
                         any(type(value) is not int or value < 0 for value in counts.values()) or
                         counts['aiOnlyBuy'] > counts['total'] or
                         counts['errors'] > counts['total']): raise ValueError()
-        run_check = scope['public_prod_run'] if manifest['scope'] == 'PROD_LIVE_PUBLIC_EXTRACT' else scope['public_run']
-        if run_check(manifest['run']) != manifest['run']: raise ValueError()
+        run = manifest['run']
+        if manifest['scope'] == 'PROD_STOPPED_PUBLIC_EXTRACT':
+            if type(run) is not dict or run.get('status') != 'stopped': raise ValueError()
+            # The public status collapses both terminal source statuses.
+            checked_run = scope['public_stopped_run']({**run, 'status': 'completed'})
+        else:
+            run_check = scope['public_prod_run'] if manifest['scope'] == 'PROD_LIVE_PUBLIC_EXTRACT' else scope['public_run']
+            checked_run = run_check(run)
+        if checked_run != run: raise ValueError()
         files = manifest['files']
         if type(files) is not dict or set(files) != set(names)-{'manifest.json'} or 'SUI_USDC.sqlite' not in files: raise ValueError()
         # Work in a new sibling directory. No unverified/partially written artifact is exposed.

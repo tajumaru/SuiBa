@@ -269,9 +269,6 @@ def public_run(record):
 def public_prod_run(record):
     # Production has no duration/cutoff and no pre-run backup: the public run
     # block names the live production session the snapshot was taken from.
-    # Only a running session can be snapshotted, so any other status is an
-    # invalid source record here (the controller refuses it earlier with
-    # EXPORT_PROD_NOT_RUNNING).
     check(type(record) is dict and type(record.get('id')) is str and
           re.fullmatch(r'[a-f0-9]{32}', record['id']) and record.get('status') == 'in_progress',
           'EXPORT_RUN_INVALID')
@@ -279,6 +276,16 @@ def public_prod_run(record):
     if type(record.get('started')) is int and 0 <= record['started'] <= 2**53:
         out['started'] = record['started']
     if type(record.get('sha')) is str and re.fullmatch(r'[a-f0-9]{40}', record['sha']): out['sha'] = record['sha']
+    return out
+
+
+def public_stopped_run(record):
+    check(type(record) is dict and record.get('status') in ('completed', 'failed_requires_review'),
+          'EXPORT_RUN_INVALID')
+    out = public_prod_run({**record, 'status': 'in_progress'})
+    out['status'] = 'stopped'
+    if type(record.get('stopped')) is int and 0 <= record['stopped'] <= 2**53:
+        out['stopped'] = record['stopped']
     return out
 
 
@@ -479,7 +486,14 @@ def build_live_export(stream, record, source_sha256):
     worker's databases with the sqlite backup API and tars those copies;
     digest is the sha256 of that exact tar stream, recorded for traceability
     (there is no pre-run backup manifest to bind against)."""
-    run = public_prod_run(record)
+    return _build_prod_export(stream, public_prod_run(record), source_sha256, 'PROD_LIVE_PUBLIC_EXTRACT')
+
+
+def build_stopped_export(stream, record, source_sha256):
+    return _build_prod_export(stream, public_stopped_run(record), source_sha256, 'PROD_STOPPED_PUBLIC_EXTRACT')
+
+
+def _build_prod_export(stream, run, source_sha256, scope):
     check(type(source_sha256) is str and re.fullmatch(r'[a-f0-9]{64}', source_sha256), 'EXPORT_ARCHIVE_INVALID')
     stream.seek(0, 2)
     check(0 < stream.tell() <= ARCHIVE_LIMIT, 'EXPORT_LIMIT_EXCEEDED')
@@ -488,4 +502,4 @@ def build_live_export(stream, record, source_sha256):
     with tempfile.TemporaryDirectory(prefix='suiba-prod-export-') as tmp:
         root = Path(tmp)
         seen = _unpack_archive(stream, root, deadline)
-        return _package(root, seen, run, 'PROD_LIVE_PUBLIC_EXTRACT', source_sha256, deadline)
+        return _package(root, seen, run, scope, source_sha256, deadline)

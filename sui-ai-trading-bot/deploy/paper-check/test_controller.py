@@ -1,13 +1,18 @@
 import importlib.util
 import contextlib
 import os
+import sqlite3
+import subprocess
+import sys
+import tarfile
 import time
 import uuid
 import json
+import io
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location('controller', Path(__file__).with_name('controller.py'))
 c = importlib.util.module_from_spec(spec)
@@ -1763,7 +1768,7 @@ class ProductionTests(unittest.TestCase):
                     if result is None:
                         raise RuntimeError('old helper image')
                     return json.dumps(result)
-                ctl.docker.call = patch_docker = unittest.mock.Mock(side_effect=docker)
+                ctl.docker.call = patch_docker = Mock(side_effect=docker)
                 self.assertEqual(ctl.stop_checks(record, False), ['DB_OR_MAINTENANCE_UNCONFIRMED'])
                 receipt = json.loads((ctl.folder(record)/'stop.json').read_bytes())
                 self.assertEqual(receipt['diagnosis'], {'stage': stage, **expected})
@@ -3853,6 +3858,106 @@ class ApproveDeployReissueTests(unittest.TestCase):
                 ctl.approve_deploy(record['id'], self.SHA)
             self.assertEqual(approval_path.read_bytes(), approval_before)
             self.assertFalse((state/('paper-deploy-'+self.SHA+'.json')).exists())
+
+
+class ProdStoppedExportTests(unittest.TestCase):
+    def controller(self, volume):
+        ctl = object.__new__(c.ProductionController)
+        ctl.record = volume/'prod.json'
+        ctl.b = FakeBroker()
+        ctl.data_dir = lambda: volume
+        ctl.identity = Mock(side_effect=FileNotFoundError)
+        return ctl
+
+    def write_record(self, ctl, status):
+        record = {'id': 'a'*32, 'controller': {'pid': 2, 'start': '1', 'boot': str(uuid.uuid4())},
+                  'mode': ctl.session_mode, 'status': status, 'started': 1, 'stopped': 2,
+                  'stage': 'stopped', 'admitted': True}
+        ctl.record.write_text(json.dumps(record))
+        return record
+
+    def assert_rejected(self, ctl, code):
+        with self.assertRaises(c.SnapshotExportRejected) as error:
+            ctl.export_prod_snapshot()
+        self.assertEqual(error.exception.code, code)
+
+    def test_stopped_statuses_export_detached_hot_wal(self):
+        writer = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA journal_mode=WAL')
+db.execute('PRAGMA wal_autocheckpoint=0')
+db.execute('CREATE TABLE baseline (value INTEGER)')
+db.commit()
+db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+db.execute('INSERT INTO baseline VALUES (42)')
+db.commit()
+os._exit(0)
+"""
+        for status in ('completed', 'failed_requires_review'):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ctl = self.controller(root)
+                record = self.write_record(ctl, status)
+                subprocess.run([sys.executable, '-I', '-c', writer, str(root/'bot.sqlite')],
+                               check=True, timeout=10)
+                before = {p.name: p.read_bytes() for p in root.iterdir()}
+                self.assertTrue(before['bot.sqlite-wal'])
+                with contextlib.closing(sqlite3.connect((root/'bot.sqlite').as_uri()+'?immutable=1', uri=True)) as main:
+                    self.assertEqual(main.execute('SELECT * FROM baseline').fetchall(), [])
+                program = root/'export.py'
+                program.write_text("""
+import hashlib
+def build_stopped_export(stream, record, digest):
+    assert hashlib.sha256(stream.getvalue()).hexdigest() == digest
+    return stream.read(), record
+""")
+                with patch.object(c, 'EXPORT_PROGRAM', program):
+                    payload, actual_record = ctl.export_prod_snapshot()
+                self.assertEqual(actual_record, record)
+                self.assertEqual({p.name: p.read_bytes() for p in root.iterdir() if p != program}, before)
+                with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+                    self.assertEqual(archive.getnames(), ['./bot.sqlite'])
+                    copy = root/'recovered.sqlite'
+                    copy.write_bytes(archive.extractfile('./bot.sqlite').read())
+                with contextlib.closing(sqlite3.connect(copy)) as restored:
+                    self.assertEqual(restored.execute('SELECT * FROM baseline').fetchall(), [(42,)])
+
+    def test_missing_or_transitional_record_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctl = self.controller(Path(tmp))
+            self.assert_rejected(ctl, 'EXPORT_PROD_NOT_RUNNING')
+            self.write_record(ctl, 'finishing')
+            self.assert_rejected(ctl, 'EXPORT_PROD_NOT_RUNNING')
+            ctl.identity.assert_not_called()
+
+    def test_supervisor_alive_or_unreadable_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctl = self.controller(Path(tmp))
+            record = self.write_record(ctl, 'completed')
+            ctl.identity.side_effect = None
+            ctl.identity.return_value = record['controller'], 'S'
+            self.assert_rejected(ctl, 'EXPORT_PROD_NOT_RUNNING')
+            ctl.identity.side_effect = PermissionError
+            self.assert_rejected(ctl, 'EXPORT_PROD_NOT_RUNNING')
+
+    def test_corrupt_database_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctl = self.controller(root)
+            self.write_record(ctl, 'completed')
+            path = root/'bot.sqlite'
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute('CREATE TABLE damaged (value INTEGER)')
+                page_size = db.execute('PRAGMA page_size').fetchone()[0]
+                page = db.execute("SELECT rootpage FROM sqlite_master WHERE name='damaged'").fetchone()[0]
+            with path.open('r+b') as db:
+                db.seek((page-1)*page_size)
+                db.write(b'\x00')
+            original = path.read_bytes()
+            with patch.object(c, 'EXPORT_PROGRAM', Path(__file__).with_name('export_snapshot.py')):
+                self.assert_rejected(ctl, 'EXPORT_DATABASE_INVALID')
+            self.assertEqual(path.read_bytes(), original)
 
 
 if __name__ == '__main__':

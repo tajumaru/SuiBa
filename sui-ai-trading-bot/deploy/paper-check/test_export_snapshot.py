@@ -789,16 +789,74 @@ class ProdLiveExportTests(unittest.TestCase):
             try: self.assertEqual(sui.execute('SELECT count(*) FROM strategy_decisions').fetchone()[0], 1)
             finally: sui.close()
 
-    def test_prod_snapshot_refuses_when_production_is_not_running(self):
+    def test_public_stopped_run_projects_only_public_fields(self):
+        record = {'id': 'd'*32, 'status': 'completed', 'started': 1, 'stopped': 2,
+                  'sha': 'b'*40, 'stage': SECRET, 'pair': 'WAL_USDC', 'mode': SECRET}
+        expected = {'id': 'd'*32, 'status': 'stopped', 'pair': 'SUI_USDC', 'mode': 'PAPER',
+                    'started': 1, 'stopped': 2, 'sha': 'b'*40}
+        self.assertEqual(e.public_stopped_run(record), expected)
+        self.assertEqual(e.public_stopped_run({**record, 'status': 'failed_requires_review'}), expected)
+        self.assertEqual(e.public_stopped_run({**record, 'started': True, 'stopped': -1, 'sha': SECRET}),
+                         {key: expected[key] for key in ('id', 'status', 'pair', 'mode')})
+        for status in ('in_progress', 'finishing', 'stopped'):
+            with self.assertRaises(e.ExportError) as error:
+                e.public_stopped_run({**record, 'status': status})
+            self.assertEqual(error.exception.code, 'EXPORT_RUN_INVALID')
+
+    def test_stopped_controller_export_validates_and_generates_review(self):
         with tempfile.TemporaryDirectory() as tmp:
-            volume = Path(tmp)/'volume'; volume.mkdir()
-            db, record = self.live_fixture(volume)
-            db.close()
-            ctl = self.controller({**record, 'status': 'completed'}, volume)
+            root = Path(tmp)
+            db, record = self.live_fixture(root)
+            with contextlib.closing(db):
+                for table in ('paper_orders', 'paper_trades'):
+                    db.execute(f'CREATE TABLE {table}(id TEXT PRIMARY KEY,timestamp INTEGER,json TEXT)')
+                db.commit()
+            ctl = self.controller({**record, 'status': 'completed', 'stopped': NOW_MS}, root)
+            ctl.exited = lambda record: True
             with patch.object(c, 'EXPORT_PROGRAM', HERE/'export_snapshot.py'):
-                with self.assertRaises(c.SnapshotExportRejected) as error: ctl.export_prod_snapshot()
-            self.assertEqual(error.exception.code, 'EXPORT_PROD_NOT_RUNNING')
-            self.assertIn('EXPORT_PROD_NOT_RUNNING', c.EXPORT_CODES)
+                package = ctl.export_prod_snapshot()
+            zip_path = root/'prod.zip'
+            zip_path.write_bytes(package)
+            output = root/'public'
+            self.assertEqual(client.unpack(zip_path, output), 2)
+            manifest = json.loads((output/'manifest.json').read_text())
+            self.assertEqual(manifest['scope'], 'PROD_STOPPED_PUBLIC_EXTRACT')
+            self.assertEqual(manifest['run'], {'id': 'd'*32, 'status': 'stopped', 'pair': 'SUI_USDC',
+                                               'mode': 'PAPER', 'started': NOW_MS, 'stopped': NOW_MS, 'sha': 'b'*40})
+            self.assertEqual(manifest['window']['to'] - manifest['window']['from'], e.WINDOW_MS)
+            report = root/'report.md'
+            candles = root/'candles.json'
+            candles.write_text('{"candles": []}')
+            since, until = NOW_MS//1000-86399, NOW_MS//1000+1
+            result = subprocess.run([sys.executable, '-I', str(HERE.parents[1]/'docker/run-review.py'),
+                                     str(output/'SUI_USDC.sqlite'), '--since', str(since), '--until', str(until),
+                                     '--candles', str(candles), '--out', str(report)],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(report.read_text().startswith('#'))
+
+    def test_client_rejects_mismatched_scope_and_run_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db, record = self.live_fixture(root)
+            db.close()
+            raw = self.snapshot_stream(root)
+            package = e.build_stopped_export(io.BytesIO(raw), {**record, 'status': 'completed'},
+                                             hashlib.sha256(raw).hexdigest())
+            forged = root/'forged.zip'
+            with zipfile.ZipFile(io.BytesIO(package)) as original:
+                for scope, status in (('PROD_LIVE_PUBLIC_EXTRACT', 'stopped'),
+                                      ('PROD_STOPPED_PUBLIC_EXTRACT', 'in_progress'),
+                                      ('PROD_STOPPED_PUBLIC_EXTRACT', 'completed')):
+                    with self.subTest(scope=scope, status=status):
+                        manifest = json.loads(original.read('manifest.json'))
+                        manifest['scope'] = scope
+                        manifest['run']['status'] = status
+                        with zipfile.ZipFile(forged, 'w') as target:
+                            for name in original.namelist():
+                                target.writestr(name, json.dumps(manifest) if name == 'manifest.json' else original.read(name))
+                        with self.assertRaises((ValueError, RuntimeError)):
+                            client.unpack(forged, root/'public')
 
     def test_prod_review_workflow_is_gated_observe_only_and_windowed(self):
         workflow = HERE.parents[2]/'.github/workflows/suiba-prod-review.yml'

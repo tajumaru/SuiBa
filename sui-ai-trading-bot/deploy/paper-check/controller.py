@@ -3187,18 +3187,14 @@ class ProductionController(Controller):
         return value
 
     def export_prod_snapshot(self):
-        # Read-only public extract of the LIVE production databases, feeding
-        # the daily production review. The worker is never stopped, signalled
-        # or reconfigured, and no helper container runs: each database is
-        # copied with the sqlite backup API (a read transaction against the
-        # running writer, WAL content included), the copies are tarred in
-        # memory, and the pinned export program applies the same allowlist
-        # and sanitizer as the pre-run extract.
-        stage = 'EXPORT_RUN_INVALID'
+        # Read-only public extract for the daily production review.
+        stage = 'EXPORT_PROD_NOT_RUNNING'
         try:
             record = self.current()
-            stage = 'EXPORT_PROD_NOT_RUNNING'
-            require(record['status'] == 'in_progress')
+            require(record is not None)
+            live = record['status'] == 'in_progress'
+            if not live:
+                require(record['status'] in ('completed', 'failed_requires_review') and self.exited(record))
             stage = 'EXPORT_PROGRAM_INVALID'
             program = self.b.read_trusted(EXPORT_PROGRAM, maximum=PROGRAM_READ_MAXIMUM)
             scope = {'__name__': 'trusted_snapshot_export'}
@@ -3215,8 +3211,21 @@ class ProductionController(Controller):
                     source_path = root/name
                     if not source_path.is_file():
                         continue
-                    source = sqlite3.connect(source_path.as_uri()+'?mode=ro', uri=True)
+                    if live:
+                        source = sqlite3.connect(source_path.as_uri()+'?mode=ro', uri=True)
+                    else:
+                        # Recovery can write to the database and WAL index.
+                        # Give SQLite a private copy of the entire file set.
+                        recovery = folder/'recovery'
+                        recovery.mkdir(exist_ok=True)
+                        for suffix in ('', '-wal', '-shm'):
+                            original = root/(name+suffix)
+                            if not suffix or original.is_file():
+                                shutil.copyfile(original, recovery/original.name)
+                        source = sqlite3.connect(recovery/name)
                     try:
+                        if not live:
+                            require(source.execute('PRAGMA integrity_check').fetchall() == [('ok',)])
                         destination = sqlite3.connect(folder/name)
                         try:
                             source.backup(destination)
@@ -3231,7 +3240,8 @@ class ProductionController(Controller):
                         archive.add(folder/name, arcname='./'+name)
             digest = hashlib.sha256(stream.getvalue()).hexdigest()
             stream.seek(0)
-            return scope['build_live_export'](stream, record, digest)
+            build = scope['build_live_export' if live else 'build_stopped_export']
+            return build(stream, record, digest)
         except Exception as error:
             code = getattr(error, 'code', None)
             raise SnapshotExportRejected(code if code in EXPORT_CODES else stage) from None
