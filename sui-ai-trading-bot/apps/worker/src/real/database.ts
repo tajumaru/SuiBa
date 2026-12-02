@@ -320,16 +320,31 @@ export class RealTradeCapDatabase {
     ).get(identityKey(identity));
   }
 
+  unreflectedBuyCount(identity: RealIdentity) {
+    const row = this.db.prepare(
+      `SELECT COUNT(*) AS n FROM real_submission_intents
+       WHERE identity_key=? AND operation='PLACE' AND side='BUY'
+       AND state='SUCCEEDED' AND reflected_at IS NULL`,
+    ).get(identityKey(identity));
+    return Number(row?.n);
+  }
+
   markTradeReflected(identity: RealIdentity, event: RealHistoryEvent, now = Date.now()) {
     if (event.kind !== "TRADE_FILL" || !event.clientOrderId ||
-        identityKey(event.identity) !== identityKey(identity)) return;
+        identityKey(event.identity) !== identityKey(identity)) return "unmatched";
     const key = identityKey(identity);
-    this.db.prepare(
+    const updated = this.db.prepare(
       `UPDATE real_submission_intents SET reflected_at=?
        WHERE identity_key=? AND digest=? AND client_order_id=? AND reflected_at IS NULL
        AND EXISTS (SELECT 1 FROM real_ledger
          WHERE identity_key=? AND chain=? AND digest=? AND event_sequence=? AND kind='TRADE_FILL')`,
     ).run(now, key, event.digest, event.clientOrderId, key, event.chain, event.digest, event.eventSequence);
+    if (updated.changes > 0) return "reflected";
+    const match = this.db.prepare(
+      `SELECT 1 FROM real_submission_intents
+       WHERE identity_key=? AND digest=? AND client_order_id=? AND reflected_at IS NOT NULL`,
+    ).get(key, event.digest, event.clientOrderId);
+    return match ? "matched" : "unmatched";
   }
 
   markTerminalReflected(identity: RealIdentity, checkedAfter: number, now = Date.now()) {
@@ -409,7 +424,7 @@ export class RealTradeCapDatabase {
   applyPage(
     identity: RealIdentity,
     events: RealHistoryEvent[],
-    page: {
+    page?: {
       cursor: string | null;
       checkpoint: string;
       checkpointHash: string;
@@ -461,18 +476,38 @@ export class RealTradeCapDatabase {
           )
           .run(JSON.stringify(baseline), expected);
       }
-      this.db
-        .prepare(
-          `INSERT INTO real_reconciliation_checkpoint VALUES(1,?,?,?,?)
-        ON CONFLICT(singleton) DO UPDATE SET cursor=excluded.cursor,checkpoint=excluded.checkpoint,
-        checkpoint_hash=excluded.checkpoint_hash,updated_at=excluded.updated_at`,
-        )
-        .run(page.cursor, page.checkpoint, page.checkpointHash, Date.now());
+      if (page) this.saveCheckpoint(page);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  advanceReconciliationCheckpoint(page: NonNullable<ReturnType<RealTradeCapDatabase["checkpoint"]>>) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const saved = this.checkpoint();
+      if (!saved ||
+          BigInt(page.checkpoint) > BigInt(saved.checkpoint) ||
+          (page.checkpoint === saved.checkpoint && page.checkpointHash === saved.checkpointHash))
+        this.saveCheckpoint(page);
+      this.db.exec("COMMIT");
+      return saved;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private saveCheckpoint(page: NonNullable<ReturnType<RealTradeCapDatabase["checkpoint"]>>) {
+    this.db
+      .prepare(
+        `INSERT INTO real_reconciliation_checkpoint VALUES(1,?,?,?,?)
+         ON CONFLICT(singleton) DO UPDATE SET cursor=excluded.cursor,checkpoint=excluded.checkpoint,
+         checkpoint_hash=excluded.checkpoint_hash,updated_at=excluded.updated_at`,
+      )
+      .run(page.cursor, page.checkpoint, page.checkpointHash, Date.now());
   }
 
   private applyBalanceDelta(

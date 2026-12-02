@@ -76,16 +76,20 @@ describe("REAL TradeCap periodic reconciliation", () => {
       if (digest === "failure") return "FAILED" as const;
       return null;
     });
+    const status = { lastSuccessAt: null, lastFailureAt: null, lastFailureReason: null };
     const stop = startRealTradeCapReconciliation(
       new RealReconciler(db, identity, { page, submissionStatus }),
+      status,
     );
     try {
       expect(page).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(0);
-      expect(error).toHaveBeenCalledWith("REAL_TRADECAP_RECONCILIATION_FAILED");
+      expect(error).toHaveBeenCalledWith("REAL_TRADECAP_RECONCILIATION_FAILED reason=offline test");
+      expect(status).toMatchObject({ lastSuccessAt: null, lastFailureAt: expect.any(Number), lastFailureReason: "offline test" });
       expect(db.nonTerminalSubmissions(identity)).toHaveLength(3);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(submissionStatus).toHaveBeenCalledTimes(3);
+      expect(status).toMatchObject({ lastSuccessAt: expect.any(Number), lastFailureReason: "offline test" });
       expect(db.nonTerminalSubmissions(identity)).toEqual([
         { digest: "pending", state: "UNKNOWN" },
       ]);
@@ -382,7 +386,7 @@ describe("REAL TradeCap read-only reconciliation", () => {
         const last = { ...event("TX_EFFECTS", "2"), checkpoint: "41" };
         const applied = caseName === "missing"
           ? [last]
-          : [{ ...first, raw: { changed: true } }, last];
+          : [{ ...first, gasMist: "6" }, last];
         db.applyPage(id(), applied, {
           cursor: null, checkpoint: "42", checkpointHash: "h42",
         });
@@ -676,5 +680,170 @@ describe("REAL TradeCap read-only reconciliation", () => {
     ).resolves.toMatchObject({ pages: 1 });
     expect(db.checkpoint()?.checkpointHash).toBe("true-hash");
     db.close();
+  });
+});
+
+describe("REAL reconciliation recovery", () => {
+  const at = (checkpoint: string, events: RealHistoryEvent[], nextCursor: string | null = null) =>
+    ({ checkpoint, checkpointHash: `h${checkpoint}`, events, nextCursor });
+
+  it("restarts an ignored cursor, deduplicates raw drift, and reflects the stored fill", async () => {
+    const db = new RealTradeCapDatabase(":memory:");
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      const fill = { ...event("TRADE_FILL", "1"), checkpoint: "0" };
+      const anchor = event("TX_EFFECTS", "2");
+      const earlier = { ...event("TX_EFFECTS", "3"), checkpoint: "41" };
+      const newer = { ...event("TX_EFFECTS", "4"), checkpoint: "43" };
+      const drift = { ...fill, raw: { changed: true } };
+      db.applyPage(id(), [fill, anchor], { cursor: "stale", checkpoint: "42", checkpointHash: "h42" });
+      db.persistBeforeSend({
+        digest: fill.digest,
+        txBytes: new Uint8Array(),
+        internalOrderId: "buy",
+        clientOrderId: "1",
+        side: "BUY",
+        identity: id(),
+        intent: {},
+      });
+      db.markSubmission(fill.digest, "SUCCEEDED");
+      expect(db.unreflectedBuyCount(id())).toBe(1);
+      const page = vi.fn(async (cursor: string | null) => {
+        expect(db.checkpoint()?.checkpoint).toBe("42");
+        expect(db.ledgerCount()).toBe(2);
+        expect(db.unreflectedBuyCount(id())).toBe(1);
+        if (cursor === "next") return at("42", [anchor, drift], "last");
+        if (cursor === "last") return at("43", [newer]);
+        return at("41", [drift, earlier], "next");
+      });
+
+      await expect(new RealReconciler(db, id(), { page }).reconcileAllPages())
+        .resolves.toEqual({ pages: 3, events: 2, nextCursor: null });
+      expect(page.mock.calls).toEqual([["stale"], [null], ["next"], ["last"]]);
+      expect(db.unreflectedBuyCount(id())).toBe(0);
+      expect(db.ledgerEvents(id())).toContainEqual(fill);
+      expect(db.checkpoint()).toEqual({ cursor: null, checkpoint: "43", checkpointHash: "h43" });
+      expect(db.hasLatch(id())).toBe(false);
+      const logs = info.mock.calls.map(([line]) => String(line));
+      expect(logs.filter((line) => line.startsWith("REAL_LEDGER_EVENT_DRIFT"))).toHaveLength(2);
+      expect(logs).toContain('REAL_RECONCILIATION_SUMMARY {"tradeFillsSeen":1,"newlyReflected":1,"unmatched":[]}');
+      expect(logs).toContain('REAL_RECONCILIATION_RECOVERED {"reason":"REAL_CHECKPOINT_REGRESSION","savedCheckpoint":"42","pageCheckpoint":"41"}');
+    } finally {
+      info.mockRestore();
+      db.close();
+    }
+  });
+
+  it("rejects a recovery that reaches a newer checkpoint without the saved event", async () => {
+    const db = new RealTradeCapDatabase(":memory:");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const anchor = event("TX_EFFECTS", "2");
+      db.applyPage(id(), [anchor], { cursor: "stale", checkpoint: "42", checkpointHash: "h42" });
+      const page = vi.fn()
+        .mockResolvedValueOnce(at("41", []))
+        .mockResolvedValueOnce(at("43", [{ ...event("TX_EFFECTS", "3"), checkpoint: "43" }]));
+      await expect(new RealReconciler(db, id(), { page }).reconcileAllPages())
+        .rejects.toThrow("REAL_CHECKPOINT_REGRESSION");
+      expect(page.mock.calls).toEqual([["stale"], [null]]);
+      expect(db.latchInfo(id(), "REAL_CHECKPOINT_REGRESSION")?.detail)
+        .toBe('42:43:["sui:testnet","digest-2","2"]');
+      expect(error).toHaveBeenCalledWith(
+        'REAL_RECONCILIATION_PROGRESS {"stage":"verifyRecovery","savedCheckpoint":"42","pageCheckpoint":"43","firstUnmatchedKey":"[\\"sui:testnet\\",\\"digest-2\\",\\"2\\"]"}',
+      );
+      expect(db.ledgerEvents(id())).toEqual([anchor]);
+      expect(db.checkpoint()?.cursor).toBe("stale");
+    } finally {
+      error.mockRestore();
+      db.close();
+    }
+  });
+
+  it("rejects a hash mismatch at the saved checkpoint during recovery", async () => {
+    const db = new RealTradeCapDatabase(":memory:");
+    try {
+      const anchor = event("TX_EFFECTS", "2");
+      db.applyPage(id(), [anchor], { cursor: "stale", checkpoint: "42", checkpointHash: "h42" });
+      const page = vi.fn()
+        .mockResolvedValueOnce(at("41", []))
+        .mockResolvedValueOnce({ ...at("42", [anchor]), checkpointHash: "different" });
+      await expect(new RealReconciler(db, id(), { page }).reconcileAllPages())
+        .rejects.toThrow("REAL_CHECKPOINT_HASH_MISMATCH");
+      expect(page.mock.calls).toEqual([["stale"], [null]]);
+      expect(db.latchInfo(id(), "REAL_CHECKPOINT_HASH_MISMATCH")?.detail).toBe("h42:different");
+      expect(db.latchInfo(id(), "REAL_CHECKPOINT_REGRESSION")).toBeUndefined();
+      expect(db.checkpoint()?.cursor).toBe("stale");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("leaves the checkpoint unchanged if the balance check throws", async () => {
+    const db = new RealTradeCapDatabase(":memory:");
+    try {
+      const anchor = event("TX_EFFECTS", "2");
+      db.applyPage(id(), [anchor], { cursor: null, checkpoint: "42", checkpointHash: "h42" });
+      const history = source([at("43", [{ ...event("TX_EFFECTS", "3"), checkpoint: "43" }])]);
+      const balanceCheck = vi.fn().mockRejectedValueOnce(Error("offline")).mockResolvedValueOnce(true);
+      const reconciler = new RealReconciler(db, id(), history, balanceCheck);
+      await expect(reconciler.reconcileAllPages()).rejects.toThrow("offline");
+      expect(db.checkpoint()?.checkpoint).toBe("42");
+      await expect(reconciler.reconcileAllPages()).resolves.toMatchObject({ events: 0 });
+      expect(db.checkpoint()?.checkpoint).toBe("43");
+      expect(db.ledgerCount()).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([false, true])("retries a stalled cursor once (stalls again: %s)", async (stallsAgain) => {
+    const db = new RealTradeCapDatabase(":memory:");
+    try {
+      const anchor = event("TX_EFFECTS", "2");
+      db.applyPage(id(), [anchor], { cursor: "stale", checkpoint: "42", checkpointHash: "h42" });
+      const page = vi.fn(async (cursor: string | null) => {
+        if (cursor === "stale") return at("42", [anchor], "stale");
+        return at("42", [anchor], stallsAgain ? "retry" : null);
+      });
+      const scan = new RealReconciler(db, id(), { page }).reconcileAllPages();
+      if (stallsAgain) {
+        await expect(scan).rejects.toThrow("REAL_RECONCILIATION_CURSOR_STALLED");
+        expect(db.latchInfo(id(), "REAL_RECONCILIATION_CURSOR_STALLED")).toBeTruthy();
+        expect(db.checkpoint()?.cursor).toBe("stale");
+      } else {
+        await expect(scan).resolves.toEqual({ pages: 1, events: 0, nextCursor: null });
+        expect(db.hasLatch(id())).toBe(false);
+        expect(db.checkpoint()?.cursor).toBeNull();
+      }
+      expect(page.mock.calls).toEqual(stallsAgain ? [["stale"], [null], ["retry"]] : [["stale"], [null]]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("logs a failed submission lookup and continues checking the others", async () => {
+    const db = new RealTradeCapDatabase(":memory:");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      for (const [index, digest] of ["unavailable", "confirmed"].entries()) {
+        db.persistBeforeSend({
+          digest, clientOrderId: String(index), internalOrderId: digest,
+          txBytes: new Uint8Array(), identity: id(), intent: {}, now: index,
+        });
+        db.markSubmission(digest, "UNKNOWN");
+      }
+      const submissionStatus = vi.fn(async (digest: string) => {
+        if (digest === "unavailable") throw Error("offline");
+        return "SUCCEEDED" as const;
+      });
+      const history = { ...source([at("42", [])]), submissionStatus };
+      await expect(new RealReconciler(db, id(), history).reconcileAllPages()).resolves.toMatchObject({ pages: 1 });
+      expect(error).toHaveBeenCalledWith('REAL_SUBMISSION_STATUS_FAILED {"digest":"unavailable","reason":"offline"}');
+      expect(db.nonTerminalSubmissions(id())).toEqual([{ digest: "unavailable", state: "UNKNOWN" }]);
+      expect(db.hasLatch(id())).toBe(false);
+    } finally {
+      error.mockRestore();
+      db.close();
+    }
   });
 });
