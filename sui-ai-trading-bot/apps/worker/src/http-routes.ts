@@ -35,6 +35,7 @@ import {
 import { comparisonOptionsSchema } from "../../../packages/backtest-engine/src/index.ts";
 import type { WorkerContext } from "./worker-context.ts";
 import { PredecessorReset } from "./predecessor-reset.ts";
+import { realReconciliationStatus } from "./real/runtime.ts";
 import { shadowTodaySummary } from "./shadow-summary.ts";
 import {
   memwalConfig,
@@ -367,6 +368,7 @@ export function createRequestHandler(ctx: WorkerContext) {
         }
         send(200, {
           ...snapshot,
+          reconciliation: snapshot.mode === "REAL" ? realReconciliationStatus() : undefined,
           resetScope: ctx.predecessorReset?.status(),
           currentResetScope: ctx.predecessorReset?.currentStatus(),
         });

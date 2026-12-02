@@ -52,20 +52,38 @@ export async function continueAfterRealLiveProbe<T>(
   return continueStartup();
 }
 
-export function startRealTradeCapReconciliation(reconciler: RealReconciler) {
+const emptyReconciliationStatus = () => ({
+  lastSuccessAt: null as number | null,
+  lastFailureAt: null as number | null,
+  lastFailureReason: null as string | null,
+});
+
+let reconciliationStatus: (() => ReturnType<typeof emptyReconciliationStatus> & {
+  unreflectedBuys: number;
+}) | undefined;
+
+export const realReconciliationStatus = () => reconciliationStatus?.();
+
+export function startRealTradeCapReconciliation(
+  reconciler: RealReconciler,
+  status = emptyReconciliationStatus(),
+) {
   let running = false;
   const reconcile = async () => {
     if (running) return;
     running = true;
     try {
       const { pages, events } = await reconciler.reconcileAllPages();
+      status.lastSuccessAt = Date.now();
       console.info(JSON.stringify({
         event: "REAL_TRADECAP_RECONCILED",
         pages,
         events,
       }));
-    } catch {
-      console.error("REAL_TRADECAP_RECONCILIATION_FAILED");
+    } catch (error) {
+      status.lastFailureAt = Date.now();
+      status.lastFailureReason = reason(error);
+      console.error(`REAL_TRADECAP_RECONCILIATION_FAILED reason=${status.lastFailureReason}`);
     } finally {
       running = false;
     }
@@ -181,20 +199,34 @@ export function createRealTradeCapRuntime(
     identity,
     db.checkpoint(),
   );
+  let lastLoggedDifferences: string | undefined;
   const reconciler = new RealReconciler(db, identity, history, async () => {
     const baseline = db.balanceBaseline(identity);
     if (!baseline) return false;
     const snapshot = await reader.snapshot();
-    return balanceEvidence(
+    const evidence = balanceEvidence(
       db.balanceLedger(identity),
       snapshot,
       baseline,
       db.appliedTradeFeeCount(identity),
-    ).explained;
+    );
+    if (!evidence.explained) {
+      const differences = JSON.stringify(evidence.differences);
+      if (differences !== lastLoggedDifferences) {
+        console.info(`REAL_BALANCE_CHECK_DIFFERENCES ${differences}`);
+        lastLoggedDifferences = differences;
+      }
+    }
+    return evidence.explained;
+  });
+  const status = emptyReconciliationStatus();
+  reconciliationStatus = () => ({
+    ...status,
+    unreflectedBuys: db.unreflectedBuyCount(identity),
   });
   return {
     executionAdapter,
-    startReconciliation: () => startRealTradeCapReconciliation(reconciler),
+    startReconciliation: () => startRealTradeCapReconciliation(reconciler, status),
     realReconciliation: () => ({
       nonTerminalSubmissions: db.nonTerminalSubmissions(identity).length,
     }),

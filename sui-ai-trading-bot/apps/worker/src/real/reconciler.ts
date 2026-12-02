@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import type {
+  HistoryPage,
   RealHistoryEvent,
   RealHistorySource,
   RealIdentity,
@@ -23,44 +23,25 @@ const stableStringify = (value: unknown): string => {
     .join(",")}}`;
 };
 
-// 「同じ出来事か」は台帳の中身だけで比べる。identity は Cap 交換で変わり、
-// timestampMs は後から足された付随情報で、旧コードが保存した出来事には無い。
-// どちらも判定から外さないと、保存済みの出来事を再取得しただけで別物になる。
-const eventHash = ({ identity, timestampMs, ...event }: RealHistoryEvent) =>
-  createHash("sha256").update(stableStringify(event)).digest("hex");
+const contents = ({ identity, timestampMs, raw, ...event }: RealHistoryEvent) =>
+  stableStringify(event);
 
-function firstUnmatchedKey(
-  events: RealHistoryEvent[],
-  ledger: RealHistoryEvent[],
-) {
-  const appliedByKey = new Map(
-    ledger.map((event) => [ledgerKey(event), event]),
-  );
-  for (const event of events) {
-    const applied = appliedByKey.get(ledgerKey(event));
-    if (!applied || eventHash(event) !== eventHash(applied))
-      return ledgerKey(event);
+type Checkpoint = ReturnType<RealTradeCapDatabase["checkpoint"]>;
+type Progress = {
+  stage: string;
+  savedCheckpoint: string | null;
+  pageCheckpoint: string | null;
+  firstUnmatchedKey: string | null;
+};
+
+class ReconciliationError extends Error {
+  constructor(
+    code: string,
+    readonly detail: string,
+    readonly recoverable = false,
+  ) {
+    super(code);
   }
-  return "order";
-}
-
-function isAtOrBefore(event: RealHistoryEvent, applied: RealHistoryEvent) {
-  const checkpoint = BigInt(event.checkpoint) - BigInt(applied.checkpoint);
-  if (checkpoint !== 0n) return checkpoint < 0n;
-  if (event.eventSequence !== applied.eventSequence)
-    return event.eventSequence < applied.eventSequence;
-  return event.digest <= applied.digest;
-}
-
-function isReplay(events: RealHistoryEvent[], ledger: RealHistoryEvent[]) {
-  const last = events.at(-1);
-  if (!last || !ledger.some((applied) => isAtOrBefore(last, applied)))
-    return false;
-  const appliedByKey = new Map(ledger.map((event) => [ledgerKey(event), event]));
-  return events.every((event) => {
-    const applied = appliedByKey.get(ledgerKey(event));
-    return applied !== undefined && eventHash(event) === eventHash(applied);
-  });
 }
 
 export class RealReconciler {
@@ -72,74 +53,245 @@ export class RealReconciler {
   ) {}
 
   async reconcileAllPages() {
-    let cursor = this.db.checkpoint()?.cursor ?? null;
-    let pages = 0;
-    let events = 0;
-    for (;;) {
-      const page = await this.source.page(cursor);
+    const run = async (
+      trigger?: ReconciliationError,
+    ): Promise<{ pages: number; events: number; nextCursor: null }> => {
       const checkpoint = this.db.checkpoint();
-      if (
-        checkpoint &&
-        page.checkpoint === checkpoint.checkpoint &&
-        page.checkpointHash !== checkpoint.checkpointHash
-      ) {
-        this.db.latch(
-          this.identity,
-          "REAL_CHECKPOINT_HASH_MISMATCH",
-          `${checkpoint.checkpointHash}:${page.checkpointHash}`,
+      const progress: Progress = {
+        stage: "page",
+        savedCheckpoint: checkpoint?.checkpoint ?? null,
+        pageCheckpoint: null,
+        firstUnmatchedKey: null,
+      };
+      try {
+        return await this.reconcilePass(
+          checkpoint,
+          trigger !== undefined,
+          progress,
         );
-        throw Error("REAL_CHECKPOINT_HASH_MISMATCH");
-      }
-      const ledgerEvents = this.db.allLedgerEvents();
-      const replay =
-        checkpoint &&
-        page.events.length > 0 &&
-        isReplay(page.events, ledgerEvents);
-      if (!replay) {
-        if (
-          checkpoint &&
-          BigInt(page.checkpoint) < BigInt(checkpoint.checkpoint)
-        ) {
+      } catch (error) {
+        console.error(
+          `REAL_RECONCILIATION_PROGRESS ${JSON.stringify(progress)}`,
+        );
+        if (error instanceof ReconciliationError) {
+          if (!trigger && error.recoverable) {
+            const result = await run(error);
+            console.info(
+              `REAL_RECONCILIATION_RECOVERED ${JSON.stringify({
+                reason: error.message,
+                savedCheckpoint: progress.savedCheckpoint,
+                pageCheckpoint: progress.pageCheckpoint,
+              })}`,
+            );
+            return result;
+          }
+          this.db.latch(this.identity, error.message, error.detail);
+        } else if (trigger) {
+          const reason = error instanceof Error ? error.message : String(error);
           this.db.latch(
             this.identity,
-            "REAL_CHECKPOINT_REGRESSION",
-            `${checkpoint.checkpoint}:${page.checkpoint}:${firstUnmatchedKey(page.events, ledgerEvents)}`,
+            trigger.message,
+            `${trigger.detail}:${reason}`,
           );
-          throw Error("REAL_CHECKPOINT_REGRESSION");
         }
-        const before = this.db.ledgerCount();
-        this.db.applyPage(this.identity, page.events, {
-          cursor: page.nextCursor,
-          checkpoint: page.checkpoint,
-          checkpointHash: page.checkpointHash,
-        });
-        events += this.db.ledgerCount() - before;
+        throw error;
       }
-      for (const event of page.events) this.db.markTradeReflected(this.identity, event);
+    };
+    return run();
+  }
+
+  private async reconcilePass(
+    checkpoint: Checkpoint,
+    recovering: boolean,
+    progress: Progress,
+  ) {
+    let cursor = recovering ? null : (checkpoint?.cursor ?? null);
+    const cursors = new Set([cursor]);
+    const drifted = new Set<string>();
+    const seen = new Map<string, RealHistoryEvent>();
+    let pages = 0;
+    let previousPage: HistoryPage | undefined;
+
+    const regression = (key: string | null, recoverable: boolean) => {
+      progress.firstUnmatchedKey = key;
+      return new ReconciliationError(
+        "REAL_CHECKPOINT_REGRESSION",
+        `${progress.savedCheckpoint}:${progress.pageCheckpoint}:${key ?? "order"}`,
+        recoverable,
+      );
+    };
+
+    const checkHash = (page: HistoryPage, saved: Checkpoint) => {
+      if (
+        saved &&
+        page.checkpoint === saved.checkpoint &&
+        page.checkpointHash !== saved.checkpointHash
+      ) {
+        throw new ReconciliationError(
+          "REAL_CHECKPOINT_HASH_MISMATCH",
+          `${saved.checkpointHash}:${page.checkpointHash}`,
+        );
+      }
+    };
+
+    for (;;) {
+      progress.stage = "page";
+      progress.pageCheckpoint = null;
+      const page = await this.source.page(cursor);
+      const saved = this.db.checkpoint();
+      progress.savedCheckpoint = saved?.checkpoint ?? null;
+      progress.pageCheckpoint = page.checkpoint;
+      progress.stage = "validatePage";
+      checkHash(page, saved);
+      checkHash(page, checkpoint);
+      if (previousPage) {
+        checkHash(page, pageCheckpoint(previousPage));
+        if (BigInt(page.checkpoint) < BigInt(previousPage.checkpoint))
+          throw regression(null, true);
+      }
+
+      const ledger = new Map(
+        this.db.allLedgerEvents().map((event) => [ledgerKey(event), event]),
+      );
+      let firstNewKey: string | null = null;
+      for (const event of page.events) {
+        const key = ledgerKey(event);
+        const applied = ledger.get(key);
+        const prior = applied ?? seen.get(key);
+        if (prior && contents(event) !== contents(prior))
+          throw regression(key, false);
+        if (!applied) firstNewKey ??= key;
+        if (
+          applied &&
+          !drifted.has(key) &&
+          stableStringify(event) !== stableStringify(applied)
+        ) {
+          console.info(`REAL_LEDGER_EVENT_DRIFT ${key}`);
+          drifted.add(key);
+        }
+        if (!seen.has(key)) seen.set(key, event);
+      }
+      if (
+        !recovering &&
+        saved &&
+        BigInt(page.checkpoint) < BigInt(saved.checkpoint) &&
+        (firstNewKey !== null || page.events.length === 0)
+      )
+        throw regression(firstNewKey, true);
+
       pages++;
       if (page.nextCursor === null) {
+        for (const [key, event] of seen) {
+          const applied = ledger.get(key);
+          if (applied && contents(event) !== contents(applied))
+            throw regression(key, false);
+        }
+        if (recovering) {
+          progress.stage = "verifyRecovery";
+          const anchors = new Set([checkpoint?.checkpoint, saved?.checkpoint]);
+          anchors.delete(undefined);
+          const verified = new Set<string>();
+          for (const [key, applied] of ledger) {
+            if (!anchors.has(applied.checkpoint)) continue;
+            if (!seen.has(key)) throw regression(key, false);
+            verified.add(applied.checkpoint);
+          }
+          if (verified.size !== anchors.size) throw regression(null, false);
+          if (saved && BigInt(page.checkpoint) < BigInt(saved.checkpoint))
+            throw regression(null, false);
+        }
+
+        // Keep an interrupted page scan from committing any ledger or cursor changes.
+        progress.stage = "applyLedger";
+        const newEvents = [...seen]
+          .filter(([key]) => !ledger.has(key))
+          .map(([, event]) => event);
+        const before = this.db.ledgerCount();
+        if (newEvents.length > 0) this.db.applyPage(this.identity, newEvents);
+        const events = this.db.ledgerCount() - before;
+
+        progress.stage = "reflectTrades";
+        let tradeFillsSeen = 0;
+        let newlyReflected = 0;
+        const unmatched = new Map<
+          string,
+          { digest: string; clientOrderId: string | null }
+        >();
+        for (const event of seen.values()) {
+          if (event.kind !== "TRADE_FILL") continue;
+          tradeFillsSeen++;
+          const result = this.db.markTradeReflected(this.identity, event);
+          if (result === "reflected") newlyReflected++;
+          if (result === "unmatched") {
+            const entry = {
+              digest: event.digest,
+              clientOrderId: event.clientOrderId ?? null,
+            };
+            unmatched.set(JSON.stringify(entry), entry);
+          }
+        }
+
+        progress.stage = "submissionStatus";
         for (const submission of this.db.nonTerminalSubmissions(
           this.identity,
         )) {
-          const status = await this.source.submissionStatus?.(
-            submission.digest,
-          );
+          let status;
+          try {
+            status = await this.source.submissionStatus?.(submission.digest);
+          } catch (error) {
+            console.error(
+              `REAL_SUBMISSION_STATUS_FAILED ${JSON.stringify({
+                digest: submission.digest,
+                reason: error instanceof Error ? error.message : String(error),
+              })}`,
+            );
+            continue;
+          }
           if (status) this.db.markSubmission(submission.digest, status);
         }
+
+        progress.stage = "balanceCheck";
         if (this.balanceCheck) {
           const checkedAfter = Date.now();
           if (await this.balanceCheck())
             this.db.markTerminalReflected(this.identity, checkedAfter);
         }
-        return {
-          pages,
-          events,
-          nextCursor: null as null,
-        };
+
+        progress.stage = "saveCheckpoint";
+        const latest = this.db.advanceReconciliationCheckpoint(
+          pageCheckpoint(page),
+        );
+        progress.savedCheckpoint = latest?.checkpoint ?? null;
+        checkHash(page, latest);
+        console.info(
+          `REAL_RECONCILIATION_SUMMARY ${JSON.stringify({
+            tradeFillsSeen,
+            newlyReflected,
+            unmatched: [...unmatched.values()],
+          })}`,
+        );
+        return { pages, events, nextCursor: null as null };
       }
-      if (page.nextCursor === cursor)
-        throw Error("REAL_RECONCILIATION_CURSOR_STALLED");
+
+      if (cursors.has(page.nextCursor)) {
+        progress.stage = "advanceCursor";
+        throw new ReconciliationError(
+          "REAL_RECONCILIATION_CURSOR_STALLED",
+          `${progress.savedCheckpoint}:${page.checkpoint}:${page.nextCursor}`,
+          true,
+        );
+      }
+      previousPage = page;
+      cursors.add(page.nextCursor);
       cursor = page.nextCursor;
     }
   }
+}
+
+function pageCheckpoint({
+  nextCursor,
+  checkpoint,
+  checkpointHash,
+}: HistoryPage) {
+  return { cursor: nextCursor, checkpoint, checkpointHash };
 }
