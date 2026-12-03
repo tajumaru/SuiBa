@@ -173,7 +173,7 @@ export function createRealTradeCapRuntime(
               chain: "sui:testnet",
               checkpoint: transaction.checkpoint,
               digest: transaction.digest,
-              eventSequence: "effects:0",
+              eventSequence: "effects:history",
               kind: "TX_EFFECTS",
               identity,
               raw: transaction.effects,

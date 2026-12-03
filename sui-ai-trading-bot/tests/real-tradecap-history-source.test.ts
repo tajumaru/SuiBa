@@ -195,9 +195,9 @@ it.each(["legacy", "before", "after"] as const)(
       },
       recordedAt,
     );
+    // Exercise gas accounting when history supplies the first effects row.
+    // Sender-first deduplication is covered by the reconciliation recovery tests.
     for (const tx of effects) {
-      const checkpoint = String(tx.effects.checkpoint.sequenceNumber);
-      const checkpointHash = tx.effects.checkpoint.digest;
       db.persistBeforeSend({
         digest: tx.digest,
         txBytes: new Uint8Array(),
@@ -207,23 +207,7 @@ it.each(["legacy", "before", "after"] as const)(
         intent: {},
         side: "BUY",
       });
-      db.applyEffects(actualIdentity, {
-        digest: tx.digest,
-        success: true,
-        checkpoint,
-        checkpointHash,
-        events: [
-          {
-            chain: "sui:testnet",
-            checkpoint,
-            digest: tx.digest,
-            eventSequence: "effects:0",
-            kind: "TX_EFFECTS",
-            identity: actualIdentity,
-            raw: {},
-          },
-        ],
-      });
+      db.markSubmission(tx.digest, "SUCCEEDED");
     }
     const history = new IndexerGraphqlHistorySource(
       "https://indexer.invalid",

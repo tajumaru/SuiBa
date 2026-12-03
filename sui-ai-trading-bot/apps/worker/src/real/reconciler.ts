@@ -6,8 +6,17 @@ import type {
 } from "./types.ts";
 import { RealTradeCapDatabase } from "./database.ts";
 
+type EventSequence = Pick<RealHistoryEvent, "kind" | "eventSequence">;
+
+const hasEffectsAlias = (event: EventSequence) =>
+  event.kind === "TX_EFFECTS" &&
+  (event.eventSequence === "effects:0" || event.eventSequence === "effects:history");
+
+const canonicalSequence = (event: EventSequence) =>
+  hasEffectsAlias(event) ? "effects:history" : event.eventSequence;
+
 const ledgerKey = (event: RealHistoryEvent) =>
-  JSON.stringify([event.chain, event.digest, event.eventSequence]);
+  JSON.stringify([event.chain, event.digest, canonicalSequence(event)]);
 
 // キーの並び順に依存しない文字列化（入れ子のキーもそろえる）。
 const stableStringify = (value: unknown): string => {
@@ -23,8 +32,21 @@ const stableStringify = (value: unknown): string => {
     .join(",")}}`;
 };
 
-const contents = ({ identity, timestampMs, raw, ...event }: RealHistoryEvent) =>
-  stableStringify(event);
+const contents = (
+  { identity, timestampMs, raw, ...event }: RealHistoryEvent,
+  other: RealHistoryEvent,
+) => {
+  if (hasEffectsAlias(event) && hasEffectsAlias(other)) {
+    // Sender effects omit the asset and gas metadata supplied by history.
+    return stableStringify({
+      ...event,
+      eventSequence: canonicalSequence(event),
+      asset: other.asset === undefined ? undefined : event.asset,
+      gasMist: other.gasMist === undefined ? undefined : event.gasMist,
+    });
+  }
+  return stableStringify(event);
+};
 
 type Checkpoint = ReturnType<RealTradeCapDatabase["checkpoint"]>;
 type Progress = {
@@ -158,7 +180,7 @@ export class RealReconciler {
         const key = ledgerKey(event);
         const applied = ledger.get(key);
         const prior = applied ?? seen.get(key);
-        if (prior && contents(event) !== contents(prior))
+        if (prior && contents(event, prior) !== contents(prior, event))
           throw regression(key, false);
         if (!applied) firstNewKey ??= key;
         if (
@@ -183,7 +205,7 @@ export class RealReconciler {
       if (page.nextCursor === null) {
         for (const [key, event] of seen) {
           const applied = ledger.get(key);
-          if (applied && contents(event) !== contents(applied))
+          if (applied && contents(event, applied) !== contents(applied, event))
             throw regression(key, false);
         }
         if (recovering) {
