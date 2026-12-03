@@ -184,14 +184,20 @@ try:
                     "verify-databases", "create-backup-volume", "backup", "persist-backup",
                     "create-container", "verify-created", "complete")
                 codes = ("DOCKER_TIMEOUT", "DOCKER_OUTPUT_TOO_LARGE", "DOCKER_OPERATION_FAILED",
+                    "HELPER_STALE",
                     "UNCLEAN_CONTAINER_STOP", "CONTAINER_IDENTITY", "STOP_UNCONFIRMED", "BACKUP_EMPTY",
                     "CREATED_CONTAINER_MISSING", "CREATED_CONTAINER_RUNNING", "INTERRUPTED", "INPUT_TIMEOUT",
                     "DIRECTORY_OWNER_MODE", "FILE_OWNER_MODE", "TRUSTED_FILE_TOO_LARGE",
                     "UNEXPECTED_REJECTION", "OS_ERROR", "PROCESS_TIMEOUT", "UNEXPECTED_EXCEPTION")
-                if (not isinstance(failure, dict) or set(failure) != {"version", "stage", "code", "process"}
+                if (not isinstance(failure, dict) or set(failure) - {"detail"} != {"version", "stage", "code", "process"}
                     or type(failure["version"]) is not int or failure["version"] != 1
                     or failure["stage"] not in stages or failure["code"] not in codes):
                     raise ValueError()
+                if "detail" in failure:
+                    detail = failure["detail"]
+                    if (type(detail) is not str or len(detail) > 256 or not re.fullmatch(
+                        r"\b(VPS_[A-Z_]+|UNSAFE_[A-Z_]+|BACKUP_[A-Z_]+)(:[A-Za-z0-9._-]+)?", detail)):
+                        raise ValueError()
                 process = failure["process"]
                 if process is not None:
                     if (not isinstance(process, dict) or set(process) !=

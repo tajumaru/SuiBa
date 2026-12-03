@@ -252,17 +252,27 @@ FAILURE_STAGES = (
 )
 FAILURE_CODES = (
     'DOCKER_TIMEOUT', 'DOCKER_OUTPUT_TOO_LARGE', 'DOCKER_OPERATION_FAILED',
+    'HELPER_STALE',
     'UNCLEAN_CONTAINER_STOP', 'CONTAINER_IDENTITY', 'STOP_UNCONFIRMED',
     'BACKUP_EMPTY', 'CREATED_CONTAINER_MISSING', 'CREATED_CONTAINER_RUNNING',
     'INTERRUPTED', 'INPUT_TIMEOUT', 'DIRECTORY_OWNER_MODE', 'FILE_OWNER_MODE',
     'TRUSTED_FILE_TOO_LARGE', 'UNEXPECTED_REJECTION', 'OS_ERROR',
     'PROCESS_TIMEOUT', 'UNEXPECTED_EXCEPTION',
 )
+STDERR_TAIL_LIMIT = 4096
+FAILURE_DETAIL_LIMIT = 256
+FAILURE_DETAIL = re.compile(r'\b(VPS_[A-Z_]+|UNSAFE_[A-Z_]+|BACKUP_[A-Z_]+)(:[A-Za-z0-9._-]+)?')
+
+
+def valid_failure_detail(detail):
+    return (type(detail) is str and len(detail) <= FAILURE_DETAIL_LIMIT and
+            FAILURE_DETAIL.fullmatch(detail) is not None)
 
 
 def validate_failure_diagnostic(value):
-    require(isinstance(value, dict) and set(value) == {'version', 'stage', 'code', 'process'},
+    require(isinstance(value, dict) and set(value) - {'detail'} == {'version', 'stage', 'code', 'process'},
             'FAILURE_DIAGNOSTIC_SCHEMA')
+    require('detail' not in value or valid_failure_detail(value['detail']), 'FAILURE_DETAIL')
     require(type(value['version']) is int and value['version'] == 1 and
             value['stage'] in FAILURE_STAGES and value['code'] in FAILURE_CODES,
             'FAILURE_DIAGNOSTIC_VALUE')
@@ -290,6 +300,9 @@ def failure_diagnostic(error, stage):
         code = 'OS_ERROR'
     process = getattr(error, '_broker_process_diagnostic', None)
     value = {'version': 1, 'stage': stage, 'code': code, 'process': process}
+    detail = getattr(error, '_broker_failure_detail', None)
+    if valid_failure_detail(detail):
+        value['detail'] = detail
     try:
         return validate_failure_diagnostic(value)
     except Exception:
@@ -507,6 +520,7 @@ def bounded_process(argv, env, output=None, timeout=180):
     limits = {'stdout': 8*1024**3 if output else 1024**2, 'stderr': 1024**2}
     counts = dict.fromkeys(limits, 0)
     captured = bytearray()
+    stderr_tail = b''
     deadline = time.monotonic()+timeout
     child = subprocess.Popen(argv, env=env, cwd='/', stdin=subprocess.DEVNULL,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -528,6 +542,9 @@ def bounded_process(argv, env, output=None, timeout=180):
                         continue
                     name = key.data
                     counts[name] += len(block)
+                    if name == 'stderr':
+                        tail = block[-STDERR_TAIL_LIMIT:]
+                        stderr_tail = stderr_tail[max(0, len(stderr_tail) + len(tail) - STDERR_TAIL_LIMIT):] + tail
                     require(counts[name] <= limits[name], 'DOCKER_OUTPUT_TOO_LARGE')
                     if name == 'stdout':
                         if output:
@@ -540,13 +557,16 @@ def bounded_process(argv, env, output=None, timeout=180):
             require(child.wait(timeout=remaining) == 0, 'DOCKER_OPERATION_FAILED')
         return bytes(captured)
     except BaseException as error:
-        # Capture only numeric observations BEFORE cleanup kills/reaps the CLI.
+        # Capture observations before cleanup kills/reaps the CLI.
         # A null exit code means the CLI had not been observed exiting yet.
         with contextlib.suppress(Exception):
             error._broker_process_diagnostic = {
                 'phase': phase, 'exit_code': child.returncode,
                 'stdout_bytes': counts['stdout'], 'stderr_bytes': counts['stderr'],
             }
+            match = FAILURE_DETAIL.search(stderr_tail.decode(errors='replace'))
+            if match and valid_failure_detail(match[0]):
+                error._broker_failure_detail = match[0]
         raise
     finally:
         # Also terminate descendants holding inherited pipe descriptors.
@@ -555,6 +575,19 @@ def bounded_process(argv, env, output=None, timeout=180):
         child.wait()
         child.stdout.close()
         child.stderr.close()
+
+
+def paper_database_suffixes(source):
+    declaration = re.search(
+        r'^\s*export\s+const\s+paperDatabaseSuffixes\s*=\s*\[([^\]]*)\]\s+as\s+const\b',
+        source, re.MULTILINE)
+    if declaration is None:
+        return None
+    literal = r"""(?:"[A-Za-z0-9._-]*"|'[A-Za-z0-9._-]*')"""
+    # Accept only a literal list. Partial matches could make a helper look stale.
+    if not re.fullmatch(rf'\s*(?:{literal}(?:\s*,\s*{literal})*\s*,?)?\s*', declaration[1]):
+        return None
+    return {quoted[1:-1] for quoted in re.findall(literal, declaration[1])}
 
 
 def successful_release_images(state):
@@ -685,6 +718,33 @@ class Broker:
             except Exception:
                 self.helper_unknown = True
             raise
+
+    def image_database_suffixes(self, image, role):
+        name = 'suiba-broker-'+self.transaction_id+'-inventory-'+role
+        args = ['run', '--rm', '--name', name, '--pull', 'never', '--network', 'none',
+                '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                '--user', '1000:1000', '--memory', '512m', '--memory-swap', '512m',
+                '--pids-limit', '64', '--entrypoint', 'cat', image,
+                '/app/apps/worker/src/paper-database-inventory.ts']
+        try:
+            return paper_database_suffixes(self.docker.call(args, timeout=15))
+        except (Rejected, OSError, UnicodeError, subprocess.TimeoutExpired):
+            with contextlib.suppress(Exception):
+                self.docker.call(['rm', '-f', name], timeout=15)
+            return None
+
+    def check_helper_freshness(self, helper, candidate):
+        helper_suffixes = self.image_database_suffixes(helper, 'helper')
+        if helper_suffixes is None:
+            return
+        candidate_suffixes = self.image_database_suffixes(candidate, 'candidate')
+        if candidate_suffixes is None:
+            return
+        missing = candidate_suffixes - helper_suffixes
+        if missing:
+            error = Rejected('HELPER_STALE')
+            error._broker_missing_suffixes = ','.join(sorted(missing))
+            raise error
 
     def snapshot(self, sha, uid, expected, target):
         with directory(self.incoming, uid) as base:
@@ -847,6 +907,14 @@ class Broker:
                     # supervisor behind a bare OS_ERROR.
                     detail['holder'] = lock_holder(self.state) or 'unknown'
                 value['detail'] = detail
+            elif value['code'] == 'HELPER_STALE':
+                value['detail'] = error._broker_missing_suffixes
+            else:
+                detail = getattr(error, '_broker_failure_detail', None)
+                if detail is None and value['code'] in ('DOCKER_INSPECT_FAILED', 'DOCKER_IMAGE_MISSING'):
+                    detail = getattr(error.__cause__, '_broker_failure_detail', None)
+                if valid_failure_detail(detail):
+                    value['detail'] = detail
             atomic(self.state/'last-failure.json', value)
         # An attempted record is the record: execute()'s outer
         # handler must not write a second one for the same failure.
@@ -949,15 +1017,20 @@ class Broker:
         self.docker.call(['volume', 'inspect', DATA, REPORTS])  # Never auto-create a ledger.
         self.docker.call(['image', 'inspect', policy['helper_image']])
         self.docker.call(['load', '-i', str(archive)])
-        identity = None
+        inspect_error = None
         for reference in dict.fromkeys([image, *manifests]):
             try:
                 identity = decode(self.docker.call(['image', 'inspect', '--format', '{{json .}}', reference]))
                 break
             except Rejected as error:
-                require(str(error) == 'DOCKER_OPERATION_FAILED', 'DOCKER_INSPECT_FAILED')
+                if str(error) != 'DOCKER_OPERATION_FAILED':
+                    raise Rejected('DOCKER_INSPECT_FAILED') from error
+                inspect_error = error
+        else:
+            raise Rejected('DOCKER_IMAGE_MISSING') from inspect_error
         require(identity is not None, 'DOCKER_IMAGE_MISSING')
         runtime = loaded_identity(identity, config_id, manifests, sha)
+        self.check_helper_freshness(policy['helper_image'], runtime)
         model['services']['bot']['image'] = runtime
         atomic(self.model, model)
         # Consume approval before mutation. Failure/retry requires a NEW admin sequence.
