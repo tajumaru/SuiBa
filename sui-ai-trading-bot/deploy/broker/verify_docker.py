@@ -52,7 +52,7 @@ class RealDocker:
             # Real offline helper exited successfully. Simulate a later CLI failure,
             # rather than treating a container's exit=0 as proof of client success.
             b.bounded_process(['/usr/bin/python3', '-c',
-                "import os;os.write(2,b'secret-fixture-stderr');raise SystemExit(23)"], {}, timeout=5)
+                "import os;os.write(2,b'secret-fixture-stderr VPS_UNKNOWN_DATABASE');raise SystemExit(23)"], {}, timeout=5)
         return '' if output else raw.decode().strip()
 
 
@@ -150,6 +150,7 @@ try:
     assert failed['failure'] == evidence and transport.evidence_before_cleanup
     assert evidence['stage'] == 'verify-databases' and evidence['code'] == 'DOCKER_OPERATION_FAILED'
     assert evidence['process']['exit_code'] == 23
+    assert evidence['detail'] == 'VPS_UNKNOWN_DATABASE'
     assert 'secret-fixture' not in json.dumps(evidence)
     final = json.loads(docker('inspect', cid))[0]
     assert not final['State']['Running'] and final['HostConfig']['RestartPolicy']['Name'] == 'no'

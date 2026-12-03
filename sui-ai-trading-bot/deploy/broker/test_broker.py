@@ -52,9 +52,15 @@ class FakeDocker:
         self.failure = None
         self.created = False
         self.rendered = model()
+        self.inventories = dict.fromkeys((HELPER, IMAGE), 'export const paperDatabaseSuffixes = [""] as const;')
 
     def call(self, args, image='', output=None, timeout=180):
         self.calls.append(args)
+        if args[0] == 'run' and '--entrypoint' in args:
+            source = self.inventories.get(args[-2])
+            if source is None:
+                raise b.Rejected('DOCKER_OPERATION_FAILED')
+            return source
         if self.failure == 'maintenance' and args[-1] == 'maintenance':
             raise b.Rejected('INJECTED')
         if self.failure == 'backup' and args[-1] == 'backup':
@@ -613,7 +619,69 @@ class BrokerTests(unittest.TestCase):
             with self.assertRaisesRegex(b.Rejected, 'APPROVAL_EXPIRED_BEFORE_MUTATION'):
                 self.broker.execute(self.req, 1001)
         self.assertFalse((self.state/'ledger.json').exists())
-        self.assertFalse(any(a[0] in ('run', 'stop', 'update') or 'create' in a for a in self.docker.calls))
+        self.assertFalse(any(a[0] in ('stop', 'update') or 'create' in a
+                             or (a[0] == 'run' and '--entrypoint' not in a)
+                             for a in self.docker.calls))
+
+    def test_extracts_only_a_complete_suffix_list(self):
+        source = """export const paperDatabaseSuffixes = [
+          "", '.pairs.sqlite', ".WAL_USDC.sqlite.chart-history.sqlite",
+        ] as const;
+        const other = [".unrelated.sqlite"];"""
+        self.assertEqual(b.paper_database_suffixes(source),
+                         {'', '.pairs.sqlite', '.WAL_USDC.sqlite.chart-history.sqlite'})
+        self.assertIsNone(b.paper_database_suffixes(source.replace('".WAL_USDC.sqlite.chart-history.sqlite"', 'other')))
+
+    def test_stale_helper_rejects_before_approval_is_consumed(self):
+        self.docker.inventories[HELPER] = 'export const paperDatabaseSuffixes = [".old.sqlite", ""] as const;'
+        self.docker.inventories[IMAGE] = (
+            'export const paperDatabaseSuffixes = [".XBTC_USDC.chart-history.sqlite", "", ".WAL_USDC.sqlite"] as const;')
+        with self.assertRaisesRegex(b.Rejected, '^HELPER_STALE$'):
+            self.broker.execute(self.req, 1001)
+        failure = json.loads((self.state/'last-failure.json').read_text())
+        self.assertEqual(failure['code'], 'HELPER_STALE')
+        self.assertEqual(failure['detail'], '.WAL_USDC.sqlite,.XBTC_USDC.chart-history.sqlite')
+        self.assertFalse((self.state/'ledger.json').exists())
+        reads = [a for a in self.docker.calls if '--entrypoint' in a]
+        self.assertEqual([a[-2] for a in reads], [HELPER, IMAGE])
+        for args in reads:
+            self.assertNotIn('-v', args)
+        self.assertFalse(any(a[-1] == 'maintenance' for a in self.docker.calls))
+
+    def test_inventory_read_failure_allows_deploy(self):
+        self.docker.inventories[IMAGE] = None
+        self.assertEqual(self.broker.execute(self.req, 1001)['status'], 'prepared_stopped')
+        self.assertTrue(any(a[-1] == 'verify' for a in self.docker.calls))
+
+    def test_helper_superset_allows_deploy(self):
+        self.docker.inventories[HELPER] = 'export const paperDatabaseSuffixes = [".old.sqlite", ""] as const;'
+        self.assertEqual(self.broker.execute(self.req, 1001)['status'], 'prepared_stopped')
+
+    def test_inspect_failure_keeps_extracted_detail(self):
+        original = self.docker.call
+        padding = 0
+
+        def call(args, **kwargs):
+            if args[:2] == ['image', 'inspect'] and '--format' in args:
+                program = (f"import os;os.write(2,b'x'*{padding});"
+                           "os.write(2,b'private output VPS_UNKNOWN_DATABASE ');raise SystemExit(3)")
+                return b.bounded_process(['/usr/bin/python3', '-c', program], {}, timeout=5)
+            return original(args, **kwargs)
+
+        self.docker.call = call
+        with self.assertRaisesRegex(b.Rejected, '^DOCKER_IMAGE_MISSING$'):
+            self.broker.execute(self.req, 1001)
+        failure = json.loads((self.state/'last-failure.json').read_text())
+        self.assertEqual(failure['detail'], 'VPS_UNKNOWN_DATABASE')
+        self.assertNotIn('private output', json.dumps(failure))
+        # Make the CLI cross its stderr limit while retaining the same code.
+        padding = 1024**2
+        with patch.object(b.time, 'time', return_value=time.time()+31):
+            with self.assertRaisesRegex(b.Rejected, '^DOCKER_INSPECT_FAILED$'):
+                self.broker.execute(self.req, 1001)
+        failure = json.loads((self.state/'last-failure.json').read_text())
+        self.assertEqual(failure['detail'], 'VPS_UNKNOWN_DATABASE')
+        self.assertNotIn('private output', json.dumps(failure))
 
     def test_fake_docker_output_limits_and_timeout(self):
         for script in ["import os;\nwhile True: os.write(1,b'x'*65536)",
@@ -634,7 +702,45 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(value['code'], 'DOCKER_OPERATION_FAILED')
             self.assertEqual(value['process']['exit_code'], expected)
             self.assertEqual(value['process']['phase'], 'wait')
+            self.assertNotIn('detail', value)
             self.assertNotIn('secret-', json.dumps(value))
+
+    def test_helper_failure_records_first_code_in_stderr_tail_only(self):
+        original = self.docker.call
+
+        def call(args, **kwargs):
+            if args[0] == 'run' and args[-1] == 'verify':
+                program = (
+                    "import os;os.write(2,b'BACKUP_OUTSIDE_TAIL ' + b'x'*4096 + "
+                    "b' secret-stderr VPS_UNKNOWN_DATABASE VPS_INTEGRITY_FAILED:bot.sqlite.pairs.sqlite');"
+                    "raise SystemExit(23)")
+                return b.bounded_process(['/usr/bin/python3', '-c', program], {}, timeout=5)
+            return original(args, **kwargs)
+
+        self.docker.call = call
+        with self.assertRaisesRegex(b.Rejected, '^DOCKER_OPERATION_FAILED$'):
+            self.broker.execute(self.req, 1001)
+        ledger = json.loads((self.state/'ledger.json').read_text())
+        evidence = (self.state/ledger['transaction']/'failure.json').read_text()
+        self.assertEqual(json.loads(evidence), ledger['failure'])
+        self.assertEqual(ledger['failure']['detail'], 'VPS_UNKNOWN_DATABASE')
+        self.assertNotIn('secret-stderr', evidence)
+        self.assertNotIn('BACKUP_OUTSIDE_TAIL', evidence)
+        self.assertNotIn('VPS_INTEGRITY_FAILED', evidence)
+
+    def test_failure_detail_is_optional_and_validated(self):
+        old = {'version': 1, 'stage': 'verify-databases', 'code': 'DOCKER_OPERATION_FAILED',
+               'process': {'phase': 'wait', 'exit_code': 23, 'stdout_bytes': 0, 'stderr_bytes': 50}}
+        self.assertEqual(b.validate_failure_diagnostic(old), old)
+        detail = 'VPS_INTEGRITY_FAILED:bot.sqlite.pairs.sqlite'
+        self.assertEqual(b.validate_failure_diagnostic(dict(old, detail=detail))['detail'], detail)
+        for invalid in (None, 'secret-stderr VPS_UNKNOWN_DATABASE', 'BACKUP_' + 'X'*256):
+            with self.subTest(detail=invalid), self.assertRaisesRegex(b.Rejected, '^FAILURE_DETAIL$'):
+                b.validate_failure_diagnostic(dict(old, detail=invalid))
+            error = b.Rejected(old['code'])
+            error._broker_process_diagnostic = old['process']
+            error._broker_failure_detail = invalid
+            self.assertEqual(b.failure_diagnostic(error, old['stage']), old)
 
     def test_failure_diagnostic_redacts_untrusted_errors_and_attributes(self):
         for error, code in ((b.Rejected('secret-token'), 'UNEXPECTED_REJECTION'),
@@ -688,7 +794,7 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(frozen['user'], '1000:1000')
         self.assertEqual(frozen['command'], [])
         for a in self.docker.calls:
-            if a[0] == 'run':
+            if a[0] == 'run' and '--entrypoint' not in a:
                 self.assertIn(HELPER, a)
                 self.assertNotIn(IMAGE, a)
             if a[0] == 'compose':
