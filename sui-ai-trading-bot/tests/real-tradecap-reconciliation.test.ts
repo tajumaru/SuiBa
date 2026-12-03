@@ -687,6 +687,93 @@ describe("REAL reconciliation recovery", () => {
   const at = (checkpoint: string, events: RealHistoryEvent[], nextCursor: string | null = null) =>
     ({ checkpoint, checkpointHash: `h${checkpoint}`, events, nextCursor });
 
+  it.each([undefined, "5"])(
+    "recovers cross-version effects:0 to effects:history with stored gas %s",
+    async (storedGas) => {
+      const db = new RealTradeCapDatabase(":memory:");
+      const identity = id();
+      try {
+        const fill = {
+          ...event("TRADE_FILL", "trade:1:SUI", identity),
+          checkpoint: "0",
+          timestampMs: 10,
+          availableAtomicDelta: "10",
+        };
+        const effects: RealHistoryEvent = {
+          chain: fill.chain,
+          checkpoint: "42",
+          digest: fill.digest,
+          eventSequence: "effects:0",
+          kind: "TX_EFFECTS",
+          identity,
+          raw: {},
+          ...(storedGas === undefined
+            ? {}
+            : { asset: "SUI" as const, gasMist: storedGas, timestampMs: 10 }),
+        };
+        const asset = {
+          availableAtomic: "0", lockedAtomic: "0", settledUnclaimedAtomic: "0", owedAtomic: "0",
+        };
+        const offset = {
+          availableAtomic: "0", lockedAtomic: "0", settledUnclaimedAtomic: "0",
+          feeAtomic: "0", gasMist: "0",
+        };
+        db.recordBalanceBaseline(identity, {
+          assets: { SUI: asset, DBUSDC: asset, DEEP: asset },
+          botGasSuiMist: "0",
+          ledgerOffsets: { SUI: offset, DBUSDC: offset, DEEP: offset },
+        }, 20);
+        db.persistBeforeSend({
+          digest: fill.digest,
+          txBytes: new Uint8Array(),
+          internalOrderId: fill.internalOrderId!,
+          clientOrderId: fill.clientOrderId!,
+          side: "BUY",
+          identity,
+          intent: {},
+        });
+        db.applyPage(identity, [], {
+          cursor: "stale", checkpoint: "41", checkpointHash: "h41",
+        });
+        db.applyEffects(identity, {
+          digest: fill.digest,
+          success: true,
+          checkpoint: "42",
+          checkpointHash: "h42",
+          events: [effects],
+        });
+        expect(db.ledgerEvents(identity)).toEqual([effects]);
+        expect(db.unreflectedBuyCount(identity)).toBe(1);
+
+        const historyEffects: RealHistoryEvent = {
+          ...effects,
+          eventSequence: "effects:history",
+          asset: "SUI",
+          gasMist: "5",
+          timestampMs: 10,
+        };
+        const page = vi.fn(async (cursor: string | null) =>
+          cursor === "stale" ? at("41", [fill]) : at("42", [fill, historyEffects]),
+        );
+        const reconciler = new RealReconciler(db, identity, { page });
+        await expect(reconciler.reconcileAllPages()).resolves.toMatchObject({ events: 1 });
+        expect(page.mock.calls).toEqual([["stale"], [null]]);
+        await expect(reconciler.reconcileAllPages()).resolves.toMatchObject({ events: 0 });
+        expect(db.ledgerEvents(identity)).toHaveLength(2);
+        expect(db.ledgerEvents(identity)).toEqual(expect.arrayContaining([effects, fill]));
+        expect(db.unreflectedBuyCount(identity)).toBe(0);
+        expect(db.balanceBaseline(identity)?.ledgerOffsets?.SUI).toMatchObject({
+          availableAtomic: "10", gasMist: storedGas ?? "0",
+        });
+        expect(db.balanceLedger(identity)).toMatchObject([
+          { asset: "SUI", gasMist: storedGas ?? "0" },
+        ]);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
   it("restarts an ignored cursor, deduplicates raw drift, and reflects the stored fill", async () => {
     const db = new RealTradeCapDatabase(":memory:");
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
