@@ -24,7 +24,7 @@ jobs:
       # The pnpm version comes from package.json's
       # packageManager pin, via Corepack.
       - run: corepack enable
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24.22.1"
       - run: node scripts/verify-node-version.mjs
@@ -201,7 +201,7 @@ jobs:
       # The Compose verifier below is plain Node with no repository
       # dependencies, so this job needs the runtime only — no
       # Corepack, no pnpm install.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24.22.1"
       # A docker-container builder is what lets the builds export
@@ -238,7 +238,7 @@ jobs:
           persist-credentials: false
       # The fixture verifier below is plain Node with no repository
       # dependencies, so this job needs the runtime only.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24.22.1"
       - name: Create a cache-capable builder
